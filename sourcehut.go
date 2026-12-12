@@ -33,20 +33,20 @@ const (
 )
 
 type NewSourcehutHostInput struct {
-	HTTPClient           *retryablehttp.Client
-	Caller               string
-	APIURL               string
-	DiffRemoteMethod     string
-	BackupDir            string
-	PersonalAccessToken  string
-	LimitUserOwned       bool
-	SkipUserRepos        bool
+	HTTPClient          *retryablehttp.Client
+	Caller              string
+	APIURL              string
+	DiffRemoteMethod    string
+	BackupDir           string
+	PersonalAccessToken string
+	LimitUserOwned      bool
+	SkipUserRepos       bool
 	// Orgs lists SourceHut usernames whose public repositories should be
 	// backed up in addition to the token owner's (unless SkipUserRepos).
 	// SourceHut has no organisations; the name matches other hosts' input.
 	// Usernames may include a leading "~".
-	Orgs            []string
-	BackupsToRetain int
+	Orgs                 []string
+	BackupsToRetain      int
 	LogLevel             int
 	BackupLFS            bool
 	EncryptionPassphrase string
