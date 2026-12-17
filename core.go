@@ -386,6 +386,7 @@ func setupBackupPaths(repo repository, backupDIR string) (workingPath, backupPat
 	if err := validateProviderPath(repo.Domain); err != nil {
 		return "", "", err
 	}
+
 	if err := validateProviderPath(repo.PathWithNameSpace); err != nil {
 		return "", "", err
 	}
@@ -419,9 +420,11 @@ func validateProviderPath(p string) errors.E {
 	if p == "" {
 		return errors.New("empty provider path")
 	}
+
 	if filepath.IsAbs(p) {
 		return errors.Errorf("absolute provider path refused: %q", p)
 	}
+
 	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
 		if part == ".." {
 			return errors.Errorf("provider path contains .. segment: %q", p)
