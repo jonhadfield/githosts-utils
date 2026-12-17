@@ -7,10 +7,10 @@
 - Minimal dependencies and portable code
 - Supports GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Codeberg, and Sourcehut
 - Clones repositories using `git --mirror` and stores timestamped bundle files
-- **Encryption support**: Optional age-based encryption for bundles and manifests
+- **Encryption support**: Optional age-based encryption for bundles, LFS archives, and their manifests
 - Optional reference comparison to skip cloning when refs have not changed
 - Ability to keep a configurable number of previous bundles
-- Optional Git LFS archival alongside each bundle
+- Optional Git LFS archival alongside each bundle (encrypted when a passphrase is set)
 - Pluggable HTTP client and simple logging via the `GITHOSTS_LOG` environment variable
 
 ## Installation
@@ -128,10 +128,11 @@ Set `BackupsToRetain` to keep only the most recent _n_ bundle files per reposito
 
 ## Encryption
 
-The library supports optional age-based encryption for all backup bundles and their associated manifests. When encryption is enabled:
+The library supports optional age-based encryption for backup bundles, Git LFS archives, and their associated manifests. When encryption is enabled:
 
 - Bundle files are encrypted and saved with a `.age` extension (e.g., `repo.20240101000000.bundle.age`)
-- Manifest files containing bundle metadata and git refs are also encrypted
+- Bundle manifest files containing metadata and git refs are also encrypted (`.manifest.age`)
+- LFS archives are encrypted as `.lfs.tar.gz.age`, with a distinct `.lfs.manifest.age` so they never overwrite bundle manifests
 - The system can seamlessly work with both encrypted and unencrypted bundles in the same repository
 
 ### Enabling Encryption

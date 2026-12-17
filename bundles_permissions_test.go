@@ -101,8 +101,8 @@ func TestManifestFilePermissions(t *testing.T) {
 		err = createLFSManifest(archivePath, timestamp)
 		require.NoError(t, err)
 
-		// Check manifest file permissions
-		manifestPath := filepath.Join(backupDir, repoName+"."+timestamp+manifestExtension)
+		// Check LFS manifest file permissions (distinct .lfs.manifest suffix)
+		manifestPath := filepath.Join(backupDir, repoName+"."+timestamp+lfsManifestExtension)
 		info, err := os.Stat(manifestPath)
 		require.NoError(t, err)
 

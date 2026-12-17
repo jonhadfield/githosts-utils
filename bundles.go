@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	bundleExtension     = ".bundle"
-	lfsArchiveExtension = ".lfs.tar.gz"
-	manifestExtension   = ".manifest"
+	bundleExtension      = ".bundle"
+	lfsArchiveExtension  = ".lfs.tar.gz"
+	manifestExtension    = ".manifest"
+	lfsManifestExtension = ".lfs.manifest"
 	// invalidBundleStringCheck checks for a portion of the following in the command output
 	// to determine if valid: "does not look like a v2 or v3 bundle file".
 	invalidBundleStringCheck = "does not look like"
@@ -127,22 +128,27 @@ func lfsArchiveExistsForLatestBundle(backupPath, repoName string) (bool, error) 
 		return false, fmt.Errorf("failed to extract timestamp from bundle name: %w", err)
 	}
 
-	// Construct expected LFS archive filename
+	// Construct expected LFS archive filename (plain or age-encrypted)
 	timestampStr := fmt.Sprintf("%014d", timestamp)
 	expectedLFSArchive := repoName + "." + timestampStr + lfsArchiveExtension
 	expectedLFSPath := filepath.Join(backupPath, expectedLFSArchive)
+	expectedEncryptedLFSPath := expectedLFSPath + encryptedBundleExtension
 
-	// Check if LFS archive exists
-	_, err = os.Stat(expectedLFSPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-
+	if _, err = os.Stat(expectedLFSPath); err == nil {
+		return true, nil
+	}
+	if !os.IsNotExist(err) {
 		return false, fmt.Errorf("failed to check LFS archive existence: %w", err)
 	}
 
-	return true, nil
+	if _, err = os.Stat(expectedEncryptedLFSPath); err == nil {
+		return true, nil
+	}
+	if !os.IsNotExist(err) {
+		return false, fmt.Errorf("failed to check encrypted LFS archive existence: %w", err)
+	}
+
+	return false, nil
 }
 
 func getLatestBundleRefs(ctx context.Context, backupPath, encryptionPassphrase string) (gitRefs, error) {
@@ -327,48 +333,14 @@ func createBundle(ctx context.Context, logLevel int, workingPath string, repo re
 }
 
 func createLFSArchive(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, encryptionPassphrase string) errors.E {
-	timestamp := getTimestamp()
-	archiveFile := repo.Name + "." + timestamp + lfsArchiveExtension
-	archiveFilePath := filepath.Join(backupPath, archiveFile)
-
-	createErr := createDirIfAbsent(backupPath)
-	if createErr != nil {
-		return errors.Errorf("failed to create backup path: %s: %s", backupPath, createErr)
-	}
-
-	logger.Printf("creating git lfs archive for: %s", repo.Name)
-
-	tarCmd := exec.CommandContext(ctx, "tar", "-czf", archiveFilePath, "lfs")
-	tarCmd.Dir = workingPath
-
-	var tarOut bytes.Buffer
-	tarCmd.Stdout = &tarOut
-	tarCmd.Stderr = &tarOut
-
-	startTar := time.Now()
-
-	if tarErr := tarCmd.Run(); tarErr != nil {
-		tarErr = fmt.Errorf("repo name: %s: %s: %w", repo.Name, strings.TrimSpace(tarOut.String()), tarErr)
-
-		return errors.Errorf("failed to create git lfs archive: %s: %s", repo.Name, tarErr)
-	}
-
-	if logLevel > 0 {
-		logger.Printf("git lfs archive create time for %s %s: %s", repo.Domain, repo.Name, time.Since(startTar).String())
-	}
-
-	// Create manifest file for LFS archive (only for encrypted archives)
-	if encryptionPassphrase != "" {
-		if manifestErr := createLFSManifest(archiveFilePath, timestamp); manifestErr != nil {
-			logger.Printf("warning: failed to create manifest for LFS archive %s: %s", archiveFile, manifestErr)
-			// Don't fail the archive creation if manifest fails
-		}
-	}
-
-	return nil
+	return writeLFSArchive(ctx, logLevel, workingPath, backupPath, repo, getTimestamp(), encryptionPassphrase)
 }
 
 func createLFSArchiveWithTimestamp(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, timestamp string, encryptionPassphrase string) errors.E {
+	return writeLFSArchive(ctx, logLevel, workingPath, backupPath, repo, timestamp, encryptionPassphrase)
+}
+
+func writeLFSArchive(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, timestamp, encryptionPassphrase string) errors.E {
 	archiveFile := repo.Name + "." + timestamp + lfsArchiveExtension
 	archiveFilePath := filepath.Join(backupPath, archiveFile)
 
@@ -398,11 +370,32 @@ func createLFSArchiveWithTimestamp(ctx context.Context, logLevel int, workingPat
 		logger.Printf("git lfs archive create time for %s %s: %s", repo.Domain, repo.Name, time.Since(startTar).String())
 	}
 
-	// Create manifest file for LFS archive (only for encrypted archives)
-	if encryptionPassphrase != "" {
-		if manifestErr := createLFSManifest(archiveFilePath, timestamp); manifestErr != nil {
-			logger.Printf("warning: failed to create manifest for LFS archive %s: %s", archiveFile, manifestErr)
-			// Don't fail the archive creation if manifest fails
+	if encryptionPassphrase == "" {
+		return nil
+	}
+
+	if manifestErr := createLFSManifest(archiveFilePath, timestamp); manifestErr != nil {
+		logger.Printf("warning: failed to create manifest for LFS archive %s: %s", archiveFile, manifestErr)
+	}
+
+	encryptedArchivePath := archiveFilePath + encryptedBundleExtension
+	logger.Printf("encrypting LFS archive: %s", archiveFile)
+
+	if err := encryptFile(archiveFilePath, encryptedArchivePath, encryptionPassphrase); err != nil {
+		return errors.Errorf("failed to encrypt LFS archive: %s", err)
+	}
+
+	if err := os.Remove(archiveFilePath); err != nil {
+		logger.Printf("warning: failed to remove unencrypted LFS archive: %s", err)
+	}
+
+	manifestPath := strings.TrimSuffix(archiveFilePath, lfsArchiveExtension) + lfsManifestExtension
+	if _, err := os.Stat(manifestPath); err == nil {
+		encryptedManifestPath := manifestPath + encryptedBundleExtension
+		if err := encryptFile(manifestPath, encryptedManifestPath, encryptionPassphrase); err != nil {
+			logger.Printf("warning: failed to encrypt LFS manifest: %s", err)
+		} else if err := os.Remove(manifestPath); err != nil {
+			logger.Printf("warning: failed to remove unencrypted LFS manifest: %s", err)
 		}
 	}
 
@@ -574,8 +567,12 @@ func pruneBackups(backupPath string, keep int) errors.E {
 
 		if !isBundleFile && !isEncryptedBundleFile {
 			// no need to mention skipping lfs archives, as they are not bundles
-			if !strings.HasSuffix(name, lfsArchiveExtension) && !strings.HasSuffix(name, manifestExtension) &&
-				!strings.HasSuffix(name, manifestExtension+encryptedBundleExtension) {
+			if !strings.HasSuffix(name, lfsArchiveExtension) &&
+				!strings.HasSuffix(name, lfsArchiveExtension+encryptedBundleExtension) &&
+				!strings.HasSuffix(name, manifestExtension) &&
+				!strings.HasSuffix(name, manifestExtension+encryptedBundleExtension) &&
+				!strings.HasSuffix(name, lfsManifestExtension) &&
+				!strings.HasSuffix(name, lfsManifestExtension+encryptedBundleExtension) {
 				logger.Printf("skipping non bundle, non lfs, and non-manifest archive file '%s'", name)
 			}
 
@@ -1140,8 +1137,9 @@ func createLFSManifest(archivePath, timestamp string) error {
 		return fmt.Errorf("failed to marshal manifest: %w", err)
 	}
 
-	// Write manifest file
-	manifestPath := strings.TrimSuffix(archivePath, lfsArchiveExtension) + ".manifest"
+	// Distinct from bundle manifests (.manifest) so encrypting an LFS archive that
+	// reuses a bundle timestamp cannot overwrite the bundle manifest.
+	manifestPath := strings.TrimSuffix(archivePath, lfsArchiveExtension) + lfsManifestExtension
 	if err := os.WriteFile(manifestPath, manifestJSON, 0o600); err != nil { //nolint:mnd // 0o600 is secure file permission
 		return fmt.Errorf("failed to write manifest file: %w", err)
 	}
