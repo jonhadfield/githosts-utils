@@ -1,0 +1,15 @@
+# Changelog
+
+## v2.3.3
+
+Security fix for [GHSA-fhw3-78h5-85rv](https://github.com/jonhadfield/soba/security/advisories/GHSA-fhw3-78h5-85rv) (affects `githosts-utils` via soba and other consumers).
+
+### Fixed
+
+- **LFS encryption:** When a passphrase is set, LFS archives are now age-encrypted to `.lfs.tar.gz.age` and their metadata to a distinct `.lfs.manifest.age`. Plaintext LFS artifacts are removed only after encryption succeeds. Bundle manifests are no longer at risk of being overwritten by LFS manifests that reuse the same timestamp.
+- **Clone argument injection:** `git clone` and `git ls-remote` pass provider-supplied URLs after `--`, so a leading-dash URL cannot be interpreted as a git option (for example `--upload-pack=...`). This matters when the configured provider API endpoint is untrusted or compromised.
+- **Backup path traversal:** Provider-supplied `Domain` / `PathWithNameSpace` values are validated (no absolute paths, no `..` segments) and checked for containment under the backup directory before any `RemoveAll` of the working path.
+
+### Docs
+
+- README documents encrypted LFS archives and the `.lfs.manifest(.age)` naming.

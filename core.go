@@ -198,7 +198,9 @@ func generateMapFromRefsCmdOutput(in []byte) (refs gitRefs) {
 func getRemoteRefs(ctx context.Context, cloneURL string) (refs gitRefs, err error) {
 	// --refs ignores pseudo-refs like HEAD and FETCH_HEAD, and also peeled tags that reference other objects
 	// this enables comparison with refs from existing bundles
-	remoteHeadsCmd := exec.CommandContext(ctx, "git", "ls-remote", "--refs", cloneURL)
+	// The "--" separator prevents a leading-dash cloneURL from being interpreted
+	// as a git option (defence-in-depth for provider-supplied URLs).
+	remoteHeadsCmd := exec.CommandContext(ctx, "git", "ls-remote", "--refs", "--", cloneURL)
 
 	out, err := remoteHeadsCmd.CombinedOutput()
 	if err != nil {
@@ -381,8 +383,27 @@ func processBackup(in processBackupInput) errors.E {
 }
 
 func setupBackupPaths(repo repository, backupDIR string) (workingPath, backupPath string, err errors.E) {
-	workingPath = filepath.Join(backupDIR, workingDIRName, repo.Domain, repo.PathWithNameSpace)
-	backupPath = filepath.Join(backupDIR, repo.Domain, repo.PathWithNameSpace)
+	if err := validateProviderPath(repo.Domain); err != nil {
+		return "", "", err
+	}
+	if err := validateProviderPath(repo.PathWithNameSpace); err != nil {
+		return "", "", err
+	}
+
+	absBackupDIR, absErr := filepath.Abs(filepath.Clean(backupDIR))
+	if absErr != nil {
+		return "", "", errors.Errorf("failed to resolve backup directory: %s: %s", backupDIR, absErr)
+	}
+
+	workingPath = filepath.Join(absBackupDIR, workingDIRName, repo.Domain, repo.PathWithNameSpace)
+	backupPath = filepath.Join(absBackupDIR, repo.Domain, repo.PathWithNameSpace)
+
+	// Provider-supplied PathWithNameSpace (and Domain) must stay inside the backup root.
+	// Without this check, values like "../../../victim" escape via Join+Clean and the
+	// subsequent RemoveAll deletes arbitrary paths (GHSA-fhw3-78h5-85rv).
+	if !pathInsideDir(absBackupDIR, workingPath) || !pathInsideDir(absBackupDIR, backupPath) {
+		return "", "", errors.Errorf("repository path escapes backup directory: %q", repo.PathWithNameSpace)
+	}
 
 	delErr := os.RemoveAll(workingPath)
 	if delErr != nil {
@@ -390,6 +411,49 @@ func setupBackupPaths(repo repository, backupDIR string) (workingPath, backupPat
 	}
 
 	return workingPath, backupPath, nil
+}
+
+// validateProviderPath rejects absolute paths and ".." segments in provider-supplied
+// path components before they are joined under the backup directory.
+func validateProviderPath(p string) errors.E {
+	if p == "" {
+		return errors.New("empty provider path")
+	}
+	if filepath.IsAbs(p) {
+		return errors.Errorf("absolute provider path refused: %q", p)
+	}
+	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
+		if part == ".." {
+			return errors.Errorf("provider path contains .. segment: %q", p)
+		}
+	}
+
+	return nil
+}
+
+// pathInsideDir reports whether candidate resolves to a path strictly inside
+// baseDir (or equal to a nested path under it). Both paths are cleaned and made absolute.
+func pathInsideDir(baseDir, candidate string) bool {
+	absBase, err := filepath.Abs(filepath.Clean(baseDir))
+	if err != nil {
+		return false
+	}
+
+	absCandidate, err := filepath.Abs(filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+
+	if absCandidate == absBase {
+		return false
+	}
+
+	rel, err := filepath.Rel(absBase, absCandidate)
+	if err != nil {
+		return false
+	}
+
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 func shouldSkipBackup(ctx context.Context, diffRemoteMethod, cloneURL, backupPath string, repo repository, encryptionPassphrase string) bool {
@@ -437,6 +501,8 @@ func cloneRepository(in cloneRepositoryInput) errors.E {
 }
 
 func buildCloneCommand(ctx context.Context, cloneURL, workingPath, backupDIR string) *exec.Cmd {
+	// The "--" separator ensures a provider-supplied cloneURL that begins with "-"
+	// cannot be interpreted as a git option (e.g. --upload-pack=...).
 	var cloneCmd *exec.Cmd
 	if strings.Contains(cloneURL, "git.sr.ht") {
 		cloneCmd = exec.CommandContext(ctx, "git",
@@ -445,9 +511,9 @@ func buildCloneCommand(ctx context.Context, cloneURL, workingPath, backupDIR str
 			"-c", "http.maxRequestBuffer=100M",
 			"-c", "url.https://git.sr.ht/.insteadOf=https://git.sr.ht/",
 			"-c", "http.extraHeader=User-Agent: git/2.39.0",
-			"clone", "-v", "--mirror", cloneURL, workingPath)
+			"clone", "-v", "--mirror", "--", cloneURL, workingPath)
 	} else {
-		cloneCmd = exec.CommandContext(ctx, "git", "clone", "-v", "--mirror", cloneURL, workingPath)
+		cloneCmd = exec.CommandContext(ctx, "git", "clone", "-v", "--mirror", "--", cloneURL, workingPath)
 	}
 
 	cloneCmd.Dir = backupDIR
