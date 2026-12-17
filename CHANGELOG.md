@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.3.5
+
+### Changed
+
+- Bump `filippo.io/age` to v1.4.0 and `gitlab.com/tozd/go/errors` to v0.12.0.
+
+### Tests
+
+- Add regression coverage for cloning and bundling repositories that use the SHA-256 object format, including refs-based skip when remote refs already match.
+
 ## v2.3.4
 
 ### Fixed
