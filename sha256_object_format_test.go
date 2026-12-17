@@ -64,6 +64,12 @@ func setupSHA256TestRepo(t *testing.T, repoDir string) {
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, "push: %s", out)
 
+	// Ensure the bare remote advertises a default branch; some git versions
+	// leave HEAD unset after the first push to an empty SHA-256 repo.
+	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	out, err = cmd.CombinedOutput()
+	require.NoError(t, err, "set bare HEAD: %s", out)
+
 	cmd = exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
 	cmd.Dir = tempWorkDir
 	out, err = cmd.CombinedOutput()
@@ -118,9 +124,11 @@ func TestBackupSHA256ObjectFormatRepository(t *testing.T) {
 	out, cloneErr := clone.CombinedOutput()
 	require.NoError(t, cloneErr, "clone from sha256 bundle: %s", out)
 
-	rev := exec.CommandContext(context.Background(), "git", "-C", cloneDir, "rev-parse", "HEAD")
+	// Prefer the concrete branch ref: after cloning a SHA-256 bundle, some git
+	// versions leave HEAD unborn even though refs/heads/main is present.
+	rev := exec.CommandContext(context.Background(), "git", "-C", cloneDir, "rev-parse", "--verify", "refs/heads/main")
 	out, revErr := rev.CombinedOutput()
-	require.NoError(t, revErr, "rev-parse from cloned bundle: %s", out)
+	require.NoError(t, revErr, "rev-parse refs/heads/main from cloned bundle: %s", out)
 	require.Len(t, strings.TrimSpace(string(out)), 64)
 }
 

@@ -7,6 +7,7 @@
 - Minimal dependencies and portable code
 - Supports GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Codeberg, and Sourcehut
 - Clones repositories using `git --mirror` and stores timestamped bundle files
+- Works with repositories that use Git's SHA-256 object format (requires a git that supports it)
 - **Encryption support**: Optional age-based encryption for bundles, LFS archives, and their manifests
 - Optional reference comparison to skip cloning when refs have not changed
 - Ability to keep a configurable number of previous bundles
@@ -19,7 +20,7 @@
 go get github.com/jonhadfield/githosts-utils/v2
 ```
 
-Requires Go 1.26 or later.
+Requires Go 1.26 or later. SHA-256 object-format repositories need a git build that supports `--object-format=sha256` (Git 2.29+).
 
 ## Quick Start
 

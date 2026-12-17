@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.3.6
+
+### Fixed
+
+- SHA-256 backup regression test now asserts `refs/heads/main` after cloning a bundle, so CI does not fail when git leaves `HEAD` unborn.
+
+### Docs
+
+- README notes SHA-256 object-format support and the git version requirement.
+
 ## v2.3.5
 
 ### Changed
