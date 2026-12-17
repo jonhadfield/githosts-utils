@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.4
+
+### Fixed
+
+- golangci-lint `wsl_v5` spacing in path validation helpers (no behaviour change).
+
 ## v2.3.3
 
 Security fix for [GHSA-fhw3-78h5-85rv](https://github.com/jonhadfield/soba/security/advisories/GHSA-fhw3-78h5-85rv) (affects `githosts-utils` via soba and other consumers).
