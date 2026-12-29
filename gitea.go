@@ -920,7 +920,7 @@ func (g *GiteaHost) Backup() ProviderBackupResult {
 			DelayEnvVar:      giteaEnvVarWorkerDelay,
 			Secrets:          []string{g.Token},
 			SetupRepo: func(repo *repository) {
-				repo.URLWithToken = urlWithToken(repo.HTTPSUrl, g.Token)
+				repo.Auth = g.apiLister().cloneAuth()
 			},
 			EncryptionPassphrase: g.EncryptionPassphrase,
 		}, jobs, results)

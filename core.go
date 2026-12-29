@@ -43,8 +43,7 @@ type repository struct {
 	SSHUrl            string
 	URLWithToken      string
 	URLWithBasicAuth  string
-	BasicAuthUser     string
-	BasicAuthPass     string
+	Auth              BasicAuth
 	IsFork            bool
 	IsArchived        bool
 	IsEmpty           bool
@@ -92,7 +91,7 @@ type gitProvider interface {
 // gitRefs is a mapping of references to SHAs.
 type gitRefs map[string]string
 
-func remoteRefsMatchLocalRefs(ctx context.Context, cloneURL, backupPath, encryptionPassphrase string) bool {
+func remoteRefsMatchLocalRefs(ctx context.Context, remote gitRemote, backupPath, encryptionPassphrase string) bool {
 	// if there's no backup path then return false
 	if _, err := os.Stat(backupPath); os.IsNotExist(err) {
 		return false
@@ -121,7 +120,7 @@ func remoteRefsMatchLocalRefs(ctx context.Context, cloneURL, backupPath, encrypt
 		return false
 	}
 
-	rHeads, err = getRemoteRefs(ctx, cloneURL)
+	rHeads, err = getRemoteRefs(ctx, remote)
 	if err != nil {
 		logger.Printf("failed to get remote refs")
 
@@ -195,46 +194,16 @@ func generateMapFromRefsCmdOutput(in []byte) (refs gitRefs) {
 	return
 }
 
-func getRemoteRefs(ctx context.Context, cloneURL string) (refs gitRefs, err error) {
-	// --refs ignores pseudo-refs like HEAD and FETCH_HEAD, and also peeled tags that reference other objects
-	// this enables comparison with refs from existing bundles
-	// The "--" separator prevents a leading-dash cloneURL from being interpreted
-	// as a git option (defence-in-depth for provider-supplied URLs).
-	remoteHeadsCmd := exec.CommandContext(ctx, "git", "ls-remote", "--refs", "--", cloneURL)
+func getRemoteRefs(ctx context.Context, remote gitRemote) (gitRefs, error) {
+	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--refs", "--", remote.address) //nolint:gosec // G204: fixed git subcommand and option terminator before the remote
+	remote.configure(cmd)
 
-	out, err := remoteHeadsCmd.CombinedOutput()
+	out, err := cmd.Output()
 	if err != nil {
-		gitErr := parseGitError(out)
-		if gitErr != "" {
-			return refs, errors.Wrapf(err, "failed to retrieve remote heads: %s", gitErr)
-		}
-
-		return refs, errors.Wrap(err, "failed to retrieve remote heads")
+		return nil, errors.Wrap(err, "failed to retrieve remote heads")
 	}
 
-	refs = generateMapFromRefsCmdOutput(out)
-
-	return
-}
-
-func getCloneURL(repo repository) string {
-	if repo.URLWithToken != "" {
-		return repo.URLWithToken
-	}
-
-	if repo.URLWithBasicAuth != "" {
-		return repo.URLWithBasicAuth
-	}
-
-	if repo.BasicAuthUser != "" && repo.BasicAuthPass != "" {
-		return fmt.Sprintf("https://%s:%s@%s", bitbucketStaticUserName, repo.BasicAuthPass, repo.HTTPSUrl)
-	}
-
-	if repo.SSHUrl != "" {
-		return repo.SSHUrl
-	}
-
-	return repo.HTTPSUrl
+	return generateMapFromRefsCmdOutput(out), nil
 }
 
 type processBackupInput struct {
@@ -251,7 +220,10 @@ type processBackupInput struct {
 
 const defaultCommandTimeout = 10 * time.Minute
 
-func processBackup(in processBackupInput) errors.E {
+func processBackup(in processBackupInput) (result errors.E) {
+	if in.EncryptionPassphrase == "" {
+		in.EncryptionPassphrase = os.Getenv("BUNDLE_PASSPHRASE")
+	}
 	// Create context with timeout
 	timeout := in.Timeout
 	if timeout == 0 {
@@ -266,28 +238,37 @@ func processBackup(in processBackupInput) errors.E {
 		return err
 	}
 
-	// Clean up any invalid bundles before starting the backup process
-	cleanupInvalidBundles(backupPath)
+	defer func() {
+		if cleanupErr := os.RemoveAll(workingPath); cleanupErr != nil {
+			result = errors.Join(result, errors.Wrap(cleanupErr, "remove temporary mirror"))
+		}
+	}()
 
-	cloneURL := getCloneURL(in.Repo)
-
-	if shouldSkipBackup(ctx, in.DiffRemoteMethod, cloneURL, backupPath, in.Repo, in.EncryptionPassphrase) {
-		return nil
-	}
-
-	if err = cloneRepository(cloneRepositoryInput{
-		Ctx:         ctx,
-		Repo:        in.Repo,
-		CloneURL:    cloneURL,
-		WorkingPath: workingPath,
-		BackupDIR:   in.BackupDIR,
-		LogLevel:    in.LogLevel,
-		Secrets:     in.Secrets,
-	}); err != nil {
+	previous, timestamp, err := nextSnapshot(backupPath)
+	if err != nil {
 		return err
 	}
 
-	if err = createBundle(ctx, in.LogLevel, workingPath, in.Repo, in.EncryptionPassphrase); err != nil {
+	remote, err := backupRemote(in.Repo)
+	if err != nil {
+		return err
+	}
+
+	if in.DiffRemoteMethod == refsMethod && remoteRefsMatchLocalRefs(ctx, remote, backupPath, in.EncryptionPassphrase) {
+		logger.Printf("skipping clone of %s as verified refs match", in.Repo.PathWithNameSpace)
+
+		return pruneBackups(backupPath, in.BackupsToKeep)
+	}
+
+	logger.Printf("cloning %s", in.Repo.PathWithNameSpace)
+	cmd := buildCloneCommand(ctx, remote.address, workingPath, in.BackupDIR)
+	remote.configure(cmd)
+
+	if out, cloneErr := cmd.CombinedOutput(); cloneErr != nil {
+		return remote.failure("cloning "+in.Repo.PathWithNameSpace, cloneErr, out, in.Secrets)
+	}
+
+	if err = createBundleAt(ctx, in.LogLevel, workingPath, in.Repo, timestamp, in.EncryptionPassphrase); err != nil {
 		if strings.HasSuffix(err.Error(), "is empty") {
 			logger.Printf("skipping empty %s repository %s", in.Repo.Domain, in.Repo.PathWithNameSpace)
 
@@ -297,89 +278,50 @@ func processBackup(in processBackupInput) errors.E {
 		return err
 	}
 
-	// Check if the bundle is a duplicate before moving
-	bundleFileName, isDuplicate, shouldReplace, checkErr := checkBundleIsDuplicate(workingPath, backupPath, in.EncryptionPassphrase)
+	bundle := stagedBundle(workingPath, in.Repo.Name, timestamp, in.EncryptionPassphrase)
+
+	duplicate, replace, checkErr := checkBundleIsDuplicate(bundle, previous, in.EncryptionPassphrase)
 	if checkErr != nil {
-		return errors.Errorf("failed to check for duplicate bundle: %s", checkErr)
+		return errors.Wrap(checkErr, "compare bundles")
 	}
 
-	isUpdated := true
-	//nolint:nestif // complex bundle management logic requires nested conditions
-	if isDuplicate && !shouldReplace {
-		// Bundle is a duplicate and doesn't need replacement, don't move it
-		logger.Printf("bundle is duplicate, not moving to backup directory")
-
-		isUpdated = false
-	} else {
-		// Bundle is not a duplicate OR needs to replace existing (encrypted replacing unencrypted)
-		createErr := createDirIfAbsent(backupPath)
-		if createErr != nil {
-			return errors.Errorf("failed to create backup path: %s: %s", backupPath, createErr)
-		}
-
-		workingBundlePath := filepath.Join(workingPath, bundleFileName)
-		backupBundlePath := filepath.Join(backupPath, bundleFileName)
-
-		// If replacing, remove the old unencrypted bundle first
-		if shouldReplace {
-			// Find and remove the old unencrypted bundle
-			oldBundlePath, err := getLatestBundlePath(backupPath)
-			if err == nil && !isEncryptedBundle(oldBundlePath) {
-				logger.Printf("removing unencrypted bundle to replace with encrypted: %s", filepath.Base(oldBundlePath))
-
-				if removeErr := os.Remove(oldBundlePath); removeErr != nil {
-					logger.Printf("warning: failed to remove old unencrypted bundle: %s", removeErr)
-				}
-
-				// Also remove old manifest if it exists
-				oldManifestPath := strings.TrimSuffix(oldBundlePath, bundleExtension) + manifestExtension
-				if _, err := os.Stat(oldManifestPath); err == nil {
-					if removeErr := os.Remove(oldManifestPath); removeErr != nil {
-						logger.Printf("warning: failed to remove old manifest: %s", removeErr)
-					}
-				}
-			} else if err != nil {
-				// Log but don't fail if we can't find the old bundle
-				logger.Printf("could not find old bundle to replace: %s", err)
-			}
-		}
-
-		if moveErr := os.Rename(workingBundlePath, backupBundlePath); moveErr != nil {
-			return errors.Errorf("failed to move bundle to backup directory: %s", moveErr)
-		}
-
-		// Handle manifest files - they might be encrypted too
-		baseWorkingName := getOriginalBundleName(bundleFileName)
-		workingManifestPath := strings.TrimSuffix(filepath.Join(workingPath, baseWorkingName), bundleExtension) + manifestExtension
-		backupManifestPath := strings.TrimSuffix(filepath.Join(backupPath, baseWorkingName), bundleExtension) + manifestExtension
-
-		// Check for encrypted manifest first
-		if isEncryptedBundle(bundleFileName) {
-			workingManifestPath += encryptedBundleExtension
-			backupManifestPath += encryptedBundleExtension
-		}
-
-		// Check if manifest exists and move it (don't fail if it doesn't exist)
-		if _, err := os.Stat(workingManifestPath); err == nil {
-			if moveErr := os.Rename(workingManifestPath, backupManifestPath); moveErr != nil {
-				logger.Printf("warning: failed to move manifest file: %s", moveErr)
-			}
-		}
+	publishBundle := !duplicate || replace
+	if !publishBundle {
+		// A duplicate may still need its missing LFS archive.
+		timestamp = strings.TrimPrefix(filepath.Base(snapshotBase(previous)), in.Repo.Name+".")
+		bundle = filepath.Join(workingPath, filepath.Base(previous))
 	}
 
-	if in.BackupLFS {
-		if err := handleLFSBackup(ctx, in.LogLevel, workingPath, backupPath, in.Repo, isUpdated, in.EncryptionPassphrase); err != nil {
+	var withLFS bool
+	if replace {
+		withLFS, err = migrateLFS(previous, bundle, timestamp, in.EncryptionPassphrase)
+		if err != nil {
 			return err
 		}
 	}
 
-	if in.BackupsToKeep > 0 {
-		if err := pruneBackups(backupPath, in.BackupsToKeep); err != nil {
+	if in.BackupLFS && !withLFS {
+		withLFS, err = stageLFS(ctx, in, remote, workingPath, backupPath, timestamp, publishBundle)
+		if err != nil {
 			return err
 		}
 	}
 
-	return nil
+	if ctx.Err() != nil {
+		return errors.Wrap(ctx.Err(), "backup cancelled before publication")
+	}
+
+	if err := publishSnapshot(bundle, backupPath, publishBundle, withLFS); err != nil {
+		return err
+	}
+
+	if replace {
+		if err := removeBundleSet(previous); err != nil {
+			return errors.Wrap(err, "remove replaced plaintext backup")
+		}
+	}
+
+	return pruneBackups(backupPath, in.BackupsToKeep)
 }
 
 func setupBackupPaths(repo repository, backupDIR string) (workingPath, backupPath string, err errors.E) {
@@ -396,22 +338,73 @@ func setupBackupPaths(repo repository, backupDIR string) (workingPath, backupPat
 		return "", "", errors.Errorf("failed to resolve backup directory: %s: %s", backupDIR, absErr)
 	}
 
-	workingPath = filepath.Join(absBackupDIR, workingDIRName, repo.Domain, repo.PathWithNameSpace)
-	backupPath = filepath.Join(absBackupDIR, repo.Domain, repo.PathWithNameSpace)
+	if repo.Name != "" && (!filepath.IsLocal(repo.Name) || filepath.Base(repo.Name) != repo.Name || repo.Name == ".") {
+		return "", "", errors.New("invalid repository filename")
+	}
 
-	// Provider-supplied PathWithNameSpace (and Domain) must stay inside the backup root.
-	// Without this check, values like "../../../victim" escape via Join+Clean and the
-	// subsequent RemoveAll deletes arbitrary paths (GHSA-fhw3-78h5-85rv).
-	if !pathInsideDir(absBackupDIR, workingPath) || !pathInsideDir(absBackupDIR, backupPath) {
+	if filepath.Base(repo.Domain) != repo.Domain || repo.Domain == workingDIRName {
+		return "", "", errors.New("invalid provider domain")
+	}
+
+	relative := filepath.Join(repo.Domain, repo.PathWithNameSpace)
+
+	backupPath = filepath.Join(absBackupDIR, relative)
+	if !pathInsideDir(absBackupDIR, backupPath) {
 		return "", "", errors.Errorf("repository path escapes backup directory: %q", repo.PathWithNameSpace)
 	}
 
-	delErr := os.RemoveAll(workingPath)
-	if delErr != nil {
-		return "", "", errors.Errorf("failed to remove working directory: %s: %s", workingPath, delErr)
+	if mkErr := os.MkdirAll(absBackupDIR, backupDirMode); mkErr != nil {
+		return "", "", errors.Wrap(mkErr, "create backup root")
+	}
+
+	root, openErr := os.OpenRoot(absBackupDIR)
+	if openErr != nil {
+		return "", "", errors.Wrap(openErr, "open backup root")
+	}
+	defer root.Close()
+
+	// Retire mirrors left by earlier versions, including on a refs skip.
+	if delErr := removeLegacyMirror(root, relative); delErr != nil {
+		return "", "", errors.Wrap(delErr, "remove legacy working directory")
+	}
+
+	if mkErr := root.MkdirAll(relative, backupDirMode); mkErr != nil {
+		return "", "", errors.Wrap(mkErr, "create backup directory")
+	}
+	// Staging beside the destination keeps publication on one filesystem.
+	workingPath, mkErr := os.MkdirTemp(backupPath, ".working-")
+	if mkErr != nil {
+		return "", "", errors.Wrap(mkErr, "create private working directory")
 	}
 
 	return workingPath, backupPath, nil
+}
+
+func removeLegacyMirror(root *os.Root, relative string) error {
+	info, err := root.Lstat(workingDIRName)
+	if os.IsNotExist(err) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("inspect old working root: %w", err)
+	}
+
+	if !info.IsDir() {
+		return errors.New("invalid working root")
+	}
+
+	old, err := root.OpenRoot(workingDIRName)
+	if err != nil {
+		return fmt.Errorf("open old working root: %w", err)
+	}
+	defer old.Close()
+
+	if err := old.RemoveAll(relative); err != nil {
+		return fmt.Errorf("remove mirror: %w", err)
+	}
+
+	return nil
 }
 
 // validateProviderPath rejects absolute paths and ".." segments in provider-supplied
@@ -426,6 +419,10 @@ func validateProviderPath(p string) errors.E {
 	}
 
 	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
+		if part == "" || part == "." {
+			return errors.New("invalid provider path segment")
+		}
+
 		if part == ".." {
 			return errors.Errorf("provider path contains .. segment: %q", p)
 		}
@@ -459,50 +456,6 @@ func pathInsideDir(baseDir, candidate string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-func shouldSkipBackup(ctx context.Context, diffRemoteMethod, cloneURL, backupPath string, repo repository, encryptionPassphrase string) bool {
-	if diffRemoteMethod == refsMethod {
-		if remoteRefsMatchLocalRefs(ctx, cloneURL, backupPath, encryptionPassphrase) {
-			logger.Printf("skipping clone of %s repo '%s' as refs match existing bundle", repo.Domain, repo.PathWithNameSpace)
-
-			return true
-		}
-	}
-
-	return false
-}
-
-type cloneRepositoryInput struct {
-	Ctx         context.Context //nolint:containedctx // context required for git operations with timeout
-	Repo        repository
-	CloneURL    string
-	WorkingPath string
-	BackupDIR   string
-	LogLevel    int
-	Secrets     []string
-}
-
-func cloneRepository(in cloneRepositoryInput) errors.E {
-	logger.Printf("cloning: %s to: %s", maskURLCredentials(in.CloneURL), in.WorkingPath)
-
-	// if in.LogLevel == 0 {
-	// 	logger.Printf("git clone command will use URL: %s", maskSecrets(in.CloneURL, in.Secrets))
-	// }
-
-	cloneCmd := buildCloneCommand(in.Ctx, in.CloneURL, in.WorkingPath, in.BackupDIR)
-
-	// Log the command being executed for debugging, with URL credentials masked
-	// maskedCmd := maskGitCommand(cloneCmd.Args)
-	// logger.Printf("executing git command: %s", maskedCmd)
-	// logger.Printf("working directory: %s", cloneCmd.Dir)
-
-	cloneOut, cloneErr := cloneCmd.CombinedOutput()
-	if cloneErr != nil {
-		return handleCloneError(in.Repo, cloneOut, cloneErr, in.CloneURL, in.Secrets)
-	}
-
-	return nil
-}
-
 func buildCloneCommand(ctx context.Context, cloneURL, workingPath, backupDIR string) *exec.Cmd {
 	// The "--" separator ensures a provider-supplied cloneURL that begins with "-"
 	// cannot be interpreted as a git option (e.g. --upload-pack=...).
@@ -524,134 +477,39 @@ func buildCloneCommand(ctx context.Context, cloneURL, workingPath, backupDIR str
 	return cloneCmd
 }
 
-func handleCloneError(repo repository, cloneOut []byte, cloneErr error, cloneURL string, secrets []string) errors.E {
-	gitErr := parseGitError(cloneOut)
-	cloneOutLines := strings.Split(string(cloneOut), "\n")
+func stageLFS(ctx context.Context, in processBackupInput, remote gitRemote, workingPath, backupPath, timestamp string, updated bool) (bool, errors.E) {
+	if !updated {
+		exists, err := lfsArchiveExistsForLatestBundle(backupPath, in.Repo.Name)
+		if err != nil {
+			return false, errors.Wrap(err, "check existing LFS archive")
+		}
 
-	logger.Printf("====== Git Clone Failed ======")
-	logger.Printf("Repository: %s", repo.Name)
-	logger.Printf("Repository Path: %s", repo.PathWithNameSpace)
-	logger.Printf("Clone URL (masked): %s", maskSecrets(cloneURL, secrets))
-	logger.Printf("Exit error: %v", cloneErr)
-
-	// Extract exit code if available
-	var exitError *exec.ExitError
-	if errors.As(cloneErr, &exitError) {
-		logger.Printf("Exit code: %d", exitError.ExitCode())
-	}
-
-	logger.Printf("Git output (last %d lines):", maxGitOutputLines)
-
-	outputLines := strings.Split(string(cloneOut), "\n")
-
-	startLine := 0
-	if len(outputLines) > maxGitOutputLines {
-		startLine = len(outputLines) - maxGitOutputLines
-	}
-
-	for i := startLine; i < len(outputLines); i++ {
-		if outputLines[i] != "" {
-			logger.Printf("  > %s", maskSecrets(outputLines[i], secrets))
+		if exists {
+			return false, nil
 		}
 	}
 
-	logger.Printf("==============================")
+	list := exec.CommandContext(ctx, "git", "lfs", "ls-files", "--all")
+	list.Dir = workingPath
 
-	if os.Getenv(envVarGitHostsLog) == "debug" {
-		fmt.Printf("debug: cloning failed for repository: %s - %s\n", repo.Name, strings.Join(cloneOutLines, ", "))
-	}
-
-	if gitErr != "" {
-		return errors.Wrapf(cloneErr, "cloning failed for repository: %s - %s. Full output: %s", repo.Name, gitErr, strings.TrimSpace(string(cloneOut)))
-	}
-
-	trimmedOutput := strings.TrimSpace(string(cloneOut))
-	if trimmedOutput != "" {
-		return errors.Wrapf(cloneErr, "cloning failed for repository: %s. Git output: %s", repo.Name, trimmedOutput)
-	}
-
-	return errors.Wrapf(cloneErr, "cloning failed for repository: %s - exit status: %v", repo.Name, cloneErr)
-}
-
-func handleLFSBackup(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, isUpdated bool, encryptionPassphrase string) errors.E {
-	needsLFSBackup, useExistingTimestamp := determineLFSBackupNeeds(backupPath, repo, isUpdated)
-
-	if !needsLFSBackup {
-		return nil
-	}
-
-	hasLFSFiles, err := checkForLFSFiles(ctx, workingPath)
+	out, err := list.Output()
 	if err != nil {
-		return err
+		return false, errors.Wrap(err, "git lfs ls-files")
 	}
 
-	if !hasLFSFiles {
-		logger.Printf("no LFS files found in %s repository %s", repo.Domain, repo.PathWithNameSpace)
-
-		return nil
+	if len(strings.TrimSpace(string(out))) == 0 {
+		return false, nil
 	}
 
-	if err := fetchLFSFiles(ctx, workingPath); err != nil {
-		return err
+	fetch := exec.CommandContext(ctx, "git", "lfs", "fetch", "--all")
+	fetch.Dir = workingPath
+	remote.configure(fetch)
+
+	if output, err := fetch.CombinedOutput(); err != nil {
+		return false, remote.failure("git lfs fetch", err, output, in.Secrets)
 	}
 
-	if useExistingTimestamp != "" {
-		return createLFSArchiveWithTimestamp(ctx, logLevel, workingPath, backupPath, repo, useExistingTimestamp, encryptionPassphrase)
-	}
-
-	return createLFSArchive(ctx, logLevel, workingPath, backupPath, repo, encryptionPassphrase)
-}
-
-func determineLFSBackupNeeds(backupPath string, repo repository, isUpdated bool) (needsBackup bool, timestamp string) {
-	if isUpdated {
-		return true, ""
-	}
-
-	lfsExists, lfsErr := lfsArchiveExistsForLatestBundle(backupPath, repo.Name)
-	if lfsErr != nil {
-		logger.Printf("failed to check LFS archive existence for %s: %s", repo.PathWithNameSpace, lfsErr)
-
-		return false, ""
-	}
-
-	if lfsExists {
-		return false, ""
-	}
-
-	logger.Printf("LFS archive missing for latest bundle of %s repository %s, creating it", repo.Domain, repo.PathWithNameSpace)
-
-	if latestBundlePath, err := getLatestBundlePath(backupPath); err == nil {
-		bundleBasename := filepath.Base(latestBundlePath)
-		if ts, err := getTimeStampPartFromFileName(bundleBasename); err == nil {
-			return true, fmt.Sprintf("%014d", ts)
-		}
-	}
-
-	return true, ""
-}
-
-func checkForLFSFiles(ctx context.Context, workingPath string) (bool, errors.E) {
-	lfsFilesCmd := exec.CommandContext(ctx, "git", "lfs", "ls-files")
-
-	lfsFilesCmd.Dir = workingPath
-
-	lfsFilesOut, lfsFilesErr := lfsFilesCmd.CombinedOutput()
-	if lfsFilesErr != nil {
-		return false, errors.Errorf("git lfs ls-files failed: %s: %s", strings.TrimSpace(string(lfsFilesOut)), lfsFilesErr)
-	}
-
-	return len(strings.TrimSpace(string(lfsFilesOut))) > 0, nil
-}
-
-func fetchLFSFiles(ctx context.Context, workingPath string) errors.E {
-	lfsCmd := exec.CommandContext(ctx, "git", "lfs", "fetch", "--all")
-	lfsCmd.Dir = workingPath
-
-	if out, err := lfsCmd.CombinedOutput(); err != nil {
-		return errors.Errorf("git lfs fetch failed: %s: %s", strings.TrimSpace(string(out)), err)
-	}
-
-	return nil
+	return true, writeLFSArchive(ctx, in.LogLevel, workingPath, workingPath, in.Repo, timestamp, in.EncryptionPassphrase)
 }
 
 func getHTTPClient() *retryablehttp.Client {

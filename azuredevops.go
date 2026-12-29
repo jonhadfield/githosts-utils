@@ -56,17 +56,15 @@ func (ad *AzureDevOpsHost) Backup() ProviderBackupResult {
 
 	for w := 1; w <= maxConcurrent; w++ {
 		go azureDevOpsWorker(WorkerConfig{
-			LogLevel:         ad.LogLevel,
-			BackupDir:        ad.BackupDir,
-			DiffRemoteMethod: ad.DiffRemoteMethod,
-			BackupsToKeep:    ad.BackupsToRetain,
-			BackupLFS:        ad.BackupLFS,
-			DefaultDelay:     azureDevOpsDefaultWorkerDelay,
-			DelayEnvVar:      azureDevOpsEnvVarWorkerDelay,
-			SetupRepo: func(repo *repository) {
-				// Azure DevOps uses BasicAuthPass and URLWithToken for secrets
-				// No additional URL setup needed as it's already configured
-			},
+			LogLevel:             ad.LogLevel,
+			BackupDir:            ad.BackupDir,
+			DiffRemoteMethod:     ad.DiffRemoteMethod,
+			BackupsToKeep:        ad.BackupsToRetain,
+			BackupLFS:            ad.BackupLFS,
+			DefaultDelay:         azureDevOpsDefaultWorkerDelay,
+			DelayEnvVar:          azureDevOpsEnvVarWorkerDelay,
+			Secrets:              []string{ad.PAT},
+			SetupRepo:            func(repo *repository) { repo.Auth = ad.cloneAuth() },
 			EncryptionPassphrase: ad.EncryptionPassphrase,
 		}, jobs, results)
 	}
@@ -99,9 +97,6 @@ func azureDevOpsWorker(config WorkerConfig, jobs <-chan repository, results chan
 			config.SetupRepo(&repo)
 		}
 
-		// Azure DevOps specific: use BasicAuthPass and URLWithToken as secrets
-		secrets := []string{repo.BasicAuthPass, repo.URLWithToken}
-
 		err := processBackup(processBackupInput{
 			LogLevel:             config.LogLevel,
 			Repo:                 repo,
@@ -109,7 +104,7 @@ func azureDevOpsWorker(config WorkerConfig, jobs <-chan repository, results chan
 			BackupsToKeep:        config.BackupsToKeep,
 			DiffRemoteMethod:     config.DiffRemoteMethod,
 			BackupLFS:            config.BackupLFS,
-			Secrets:              secrets,
+			Secrets:              config.Secrets,
 			EncryptionPassphrase: config.EncryptionPassphrase,
 		})
 		results <- repoBackupResult(repo, err)
@@ -299,20 +294,12 @@ func (ad *AzureDevOpsHost) describeAzureDevOpsOrgsRepos(org string) ([]repositor
 	var gRepos []repository
 
 	for _, repo := range allRepos {
-		var cloneURL string
-
-		cloneURL, err = AddBasicAuthToURL(repo.WebUrl, ad.UserName, ad.PAT)
-		if err != nil {
-			return nil, errors.Errorf("failed to add basic auth to URL: %s - %s", repo.WebUrl, err)
-		}
-
 		gRepos = append(gRepos, repository{
 			Name:              repo.Name,
 			Owner:             org,
 			PathWithNameSpace: org + "/" + repo.Project.Name + "/" + repo.Name,
 			Domain:            azureDevOpsDomain,
-			HTTPSUrl:          repo.RemoteUrl,
-			URLWithToken:      cloneURL,
+			HTTPSUrl:          repo.WebUrl,
 		})
 	}
 

@@ -443,21 +443,11 @@ func TestManifestHashComparisonWithEncryptedBundles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, encryptedManifestFiles, 1, "Should still have only one manifest since duplicate was detected")
 
-	// Test that manifest comparison works for encrypted bundles
-	workingDir := filepath.Join(tempDir, "working")
-	bundleFileName, isDuplicate, shouldReplace, checkErr := checkBundleIsDuplicate(workingDir, backupRepoDir, passphrase)
-
-	// Note: checkBundleIsDuplicate expects a bundle in working directory, so this test verifies the logic
-	// The actual duplicate detection during backup is verified above by checking only one bundle exists
-	if checkErr != nil {
-		// It's expected that checkBundleIsDuplicate might fail if no bundle is in working directory
-		// The important thing is that the backup process above correctly detected duplicates
-		t.Logf("checkBundleIsDuplicate returned error as expected when no working bundle: %v", checkErr)
-	}
-
-	_ = bundleFileName
-	_ = isDuplicate
-	_ = shouldReplace
+	manifest, err := readBundleManifestWithPassphrase(encryptedBundleFiles[0], passphrase)
+	require.NoError(t, err)
+	require.NotNil(t, manifest)
+	require.NotEmpty(t, manifest.EncryptedHash)
+	require.NoError(t, checkEncryptedHash(encryptedBundleFiles[0], manifest))
 }
 
 func TestEncryptedBundleDetection(t *testing.T) {
@@ -481,140 +471,17 @@ func TestEncryptedBundleDetection(t *testing.T) {
 	}
 }
 
-// TestBackupWithBundlePassphraseEnvVar tests that setting BUNDLE_PASSPHRASE environment variable
-// results in encrypted bundles
 func TestBackupWithBundlePassphraseEnvVar(t *testing.T) {
-	// Save original env var value and restore after test
-	originalPassphrase := os.Getenv("BUNDLE_PASSPHRASE")
-	defer os.Setenv("BUNDLE_PASSPHRASE", originalPassphrase)
-
-	// Create temporary directories
-	tempDir, err := os.MkdirTemp("", "backup-test-env-passphrase")
+	t.Setenv("BUNDLE_PASSPHRASE", "environment passphrase")
+	in, dir := localBackup(t)
+	require.NoError(t, processBackup(in))
+	path, err := getLatestBundlePath(dir)
 	require.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	repoDir := filepath.Join(tempDir, "test-repo")
-	require.NoError(t, os.MkdirAll(repoDir, 0o755))
-	setupTestRepo(t, repoDir)
-
-	backupDir := filepath.Join(tempDir, "backup")
-	require.NoError(t, os.MkdirAll(backupDir, 0o755))
-
-	// Create a test repository
-	repo := repository{
-		Name:              "test-repo",
-		Owner:             "test-owner",
-		PathWithNameSpace: "test-owner/test-repo",
-		Domain:            "test.com",
-		HTTPSUrl:          "file://" + repoDir,
-	}
-
-	// Set BUNDLE_PASSPHRASE environment variable
-	testPassphrase := "test-env-passphrase-secure-123" //nolint:gosec // Test passphrase
-	os.Setenv("BUNDLE_PASSPHRASE", testPassphrase)
-
-	// Test backup with environment variable passphrase (no passphrase in input)
-	_ = processBackup(processBackupInput{
-		LogLevel:             1,
-		Repo:                 repo,
-		BackupDIR:            backupDir,
-		BackupsToKeep:        5,
-		DiffRemoteMethod:     "clone",
-		BackupLFS:            false,
-		Secrets:              []string{},
-		EncryptionPassphrase: "", // Empty - should use env var
-	})
-
-	// Note: processBackup doesn't read env vars directly, so we need to test through the worker functions
-	// Let's create a more realistic test using the worker function
-
-	// Unset env var for first test
-	os.Unsetenv("BUNDLE_PASSPHRASE")
-
-	// Create job and results channels
-	jobs := make(chan repository, 1)
-	results := make(chan RepoBackupResults, 1)
-
-	// Send the repo to the jobs channel
-	jobs <- repo
-	close(jobs)
-
-	// Run GitHub worker without env var
-	go gitHubWorker(WorkerConfig{
-		LogLevel:         1,
-		BackupDir:        backupDir,
-		DiffRemoteMethod: "clone",
-		BackupsToKeep:    5,
-		BackupLFS:        false,
-		DefaultDelay:     500,
-		DelayEnvVar:      "GITHUB_WORKER_DELAY",
-		Secrets:          []string{"dummy-token"},
-		SetupRepo: func(repo *repository) {
-			repo.URLWithToken = urlWithToken(repo.HTTPSUrl, "dummy-token")
-		},
-		EncryptionPassphrase: "",
-	}, jobs, results)
-
-	// Get result
-	result := <-results
-
-	// Verify unencrypted bundle was created (no passphrase)
-	backupRepoDir := filepath.Join(backupDir, repo.Domain, repo.PathWithNameSpace)
-	bundleFiles, err := filepath.Glob(filepath.Join(backupRepoDir, "*.bundle"))
+	require.True(t, isEncryptedBundle(path))
+	refs, err := getLatestBundleRefs(t.Context(), dir, "environment passphrase")
 	require.NoError(t, err)
-
-	var plainBundles []string
-	for _, f := range bundleFiles {
-		if !strings.HasSuffix(f, ".bundle.age") {
-			plainBundles = append(plainBundles, f)
-		}
-	}
-	assert.GreaterOrEqual(t, len(plainBundles), 0, "Should have plain bundles when no encryption passphrase")
-
-	// Clean up for next test
-	os.RemoveAll(backupRepoDir)
-
-	// Now test with BUNDLE_PASSPHRASE env var set
-	os.Setenv("BUNDLE_PASSPHRASE", testPassphrase)
-
-	// Create new channels
-	jobs2 := make(chan repository, 1)
-	results2 := make(chan RepoBackupResults, 1)
-
-	// Send the repo to the jobs channel
-	jobs2 <- repo
-	close(jobs2)
-
-	// Run GitHub worker with env var passphrase
-	go gitHubWorker(WorkerConfig{
-		LogLevel:         1,
-		BackupDir:        backupDir,
-		DiffRemoteMethod: "clone",
-		BackupsToKeep:    5,
-		BackupLFS:        false,
-		DefaultDelay:     500,
-		DelayEnvVar:      "GITHUB_WORKER_DELAY",
-		Secrets:          []string{"dummy-token"},
-		SetupRepo: func(repo *repository) {
-			repo.URLWithToken = urlWithToken(repo.HTTPSUrl, "dummy-token")
-		},
-		EncryptionPassphrase: testPassphrase,
-	}, jobs2, results2)
-
-	// Get result
-	result2 := <-results2
-	_ = result
-	_ = result2
-
-	// Verify encrypted bundle was created
-	encryptedBundleFiles, err := filepath.Glob(filepath.Join(backupRepoDir, "*.bundle.age"))
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, len(encryptedBundleFiles), 0, "Should have encrypted bundles when passphrase is set")
-
-	// Verify encrypted manifest was created
-	encryptedManifestFiles, err := filepath.Glob(filepath.Join(backupRepoDir, "*.manifest.age"))
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, len(encryptedManifestFiles), 0, "Should have encrypted manifests when passphrase is set")
+	require.NotEmpty(t, refs)
+	require.NoFileExists(t, getOriginalBundleName(path))
 }
 
 // TestProviderHostsWithBundlePassphrase tests that all provider hosts correctly use the BUNDLE_PASSPHRASE
@@ -776,7 +643,7 @@ func TestWrongPassphraseScenarios(t *testing.T) {
 	// Test 2: Try to compare refs with wrong passphrase
 	t.Run("RemoteRefsMatchWithWrongPassphrase", func(t *testing.T) {
 		repoURL := "file://" + repoDir
-		matches := remoteRefsMatchLocalRefs(context.Background(), repoURL, backupRepoDir, wrongPassphrase)
+		matches := remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: repoURL}, backupRepoDir, wrongPassphrase)
 		assert.False(t, matches, "Refs should not match when wrong passphrase is provided")
 	})
 
@@ -819,7 +686,9 @@ func TestWrongPassphraseScenarios(t *testing.T) {
 		require.NoError(t, err)
 
 		// Try to check if duplicate with wrong passphrase
-		_, isDuplicate, _, err := checkBundleIsDuplicate(workingDir, backupRepoDir, wrongPassphrase)
+		previous, err := getLatestBundlePath(backupRepoDir)
+		require.NoError(t, err)
+		isDuplicate, _, err := checkBundleIsDuplicate(testBundle, previous, wrongPassphrase)
 
 		// Should either error or return false for isDuplicate
 		if err != nil {
@@ -908,7 +777,7 @@ func TestCorruptEncryptedFileScenarios(t *testing.T) {
 
 		// Try refs comparison with corrupted bundle
 		repoURL := "file://" + repoDir
-		matches := remoteRefsMatchLocalRefs(context.Background(), repoURL, backupRepoDir, passphrase)
+		matches := remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: repoURL}, backupRepoDir, passphrase)
 		assert.False(t, matches, "Refs should not match when bundle is corrupted")
 
 		// Restore original files for other tests

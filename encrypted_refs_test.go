@@ -124,10 +124,10 @@ func TestRemoteRefsMatchWithEncryptedBundle(t *testing.T) {
 
 	// Test refs matching with encrypted bundle and correct passphrase
 	repoURL := "file://" + repoDir
-	matches := remoteRefsMatchLocalRefs(context.Background(), repoURL, backupRepoDir, testPassphrase)
+	matches := remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: repoURL}, backupRepoDir, testPassphrase)
 	assert.True(t, matches, "Refs should match when passphrase is provided for encrypted bundle")
 
 	// Test refs matching with encrypted bundle but no passphrase
-	matches = remoteRefsMatchLocalRefs(context.Background(), repoURL, backupRepoDir, "")
+	matches = remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: repoURL}, backupRepoDir, "")
 	assert.False(t, matches, "Refs should not match when no passphrase provided for encrypted bundle")
 }

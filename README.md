@@ -63,8 +63,8 @@ func main() {
 
 Each host accepts a `DiffRemoteMethod` value of either `"clone"` or `"refs"`:
 
-- `clone` (default) – always clone and create a new bundle
-- `refs` – fetch remote references first and skip cloning when the refs match the latest bundle
+- `clone` (default) – clone the repository and discard a duplicate bundle after verification
+- `refs` – skip the remote clone only if the latest bundle passes its integrity check, its encryption mode matches and its refs match the remote
 
 ### Codeberg
 
@@ -125,7 +125,15 @@ The GitLab, Gitea and Codeberg listers also work without a token, listing only p
 
 ### Retaining Bundles
 
-Set `BackupsToRetain` to keep only the most recent _n_ bundle files per repository. Older bundles are automatically deleted after a successful backup.
+Set `BackupsToRetain` to keep the most recent _n_ bundles per repository. Zero disables pruning. Retention removes expired bundles and the manifests and LFS archives that share their repository name, timestamp and encryption mode. Older LFS archives with different timestamps are left alone because the library cannot reliably match them to a bundle.
+
+### Backup verification and storage
+
+Each run stages its mirror in a private temporary directory beside the destination. Git receives HTTPS credentials through a temporary credential helper scoped to the remote host. The library removes the temporary directory on success, failure and skipped backups. A forced process termination can leave temporary files behind.
+
+Before publishing a new bundle, the library restores it to a temporary mirror and runs `git fsck --full`. It publishes the matching manifests and any LFS archive first, then the bundle, and only then removes a replaced backup or applies retention. Allow space for the working mirror and staged files on the backup volume, and a temporary mirror in the system temporary directory.
+
+With `refs`, checking an existing plaintext bundle also requires a local restore. Encrypted bundles with a current manifest use a SHA-256 checksum of the encrypted file instead. A legacy or unreadable manifest triggers a temporary decryption and local restore. A failed integrity check forces a fresh remote backup.
 
 ## Encryption
 
@@ -138,7 +146,7 @@ The library supports optional age-based encryption for backup bundles, Git LFS a
 
 ### Enabling Encryption
 
-You can enable encryption in two ways:
+A non-empty `EncryptionPassphrase` takes precedence over `BUNDLE_PASSPHRASE`. Leave both empty to create plaintext backups.
 
 1. **Via environment variable**: Set `BUNDLE_PASSPHRASE` to your encryption passphrase
 2. **Via host configuration**: Pass the `EncryptionPassphrase` parameter when creating a host
@@ -153,10 +161,9 @@ host, err := githosts.NewGitHubHost(githosts.NewGitHubHostInput{
 
 ### Encryption Behavior
 
-- When using the `refs` diff method, the system can compare encrypted bundles without decrypting them by using manifest files
-- If you switch from encrypted to unencrypted backups (or vice versa), the system handles this gracefully
-- Wrong passphrases are detected and reported with appropriate error messages
-- Corrupted encrypted files are handled safely with fallback mechanisms
+- When encryption is enabled, an identical latest plaintext bundle is replaced only after its encrypted replacement has been published. Its matching LFS archive is encrypted too, even when fetching LFS is disabled.
+- Older snapshots keep their existing encryption mode until retention removes them. Enabling encryption does not convert the entire backup history.
+- If the passphrase changes, the library can create a new encrypted backup. Keep the old passphrase for older snapshots. The normal retention limit still applies.
 
 ## Environment Variables
 

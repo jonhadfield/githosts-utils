@@ -105,9 +105,11 @@ func TestCheckBundleIsDuplicateWithInvalidBundles(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check for duplicate
-	bundleFile, isDuplicate, shouldReplace, err := checkBundleIsDuplicate(workingDir, backupDir, "")
+	previous, _, listErr := nextSnapshot(backupDir)
+	require.NoError(t, listErr)
+	assert.Empty(t, previous)
+	isDuplicate, shouldReplace, err := checkBundleIsDuplicate(validBundlePath, previous, "")
 	assert.NoError(t, err, "checkBundleIsDuplicate should not fail")
-	assert.Equal(t, validBundleName, bundleFile)
 	assert.False(t, isDuplicate, "Should not be duplicate when no valid bundles exist")
 	assert.False(t, shouldReplace)
 

@@ -31,7 +31,7 @@ func TestRemoteRefsMatchLocalRefsTrue(t *testing.T) {
 		t.Fatalf("bundle: %v %s", err, out)
 	}
 
-	if !remoteRefsMatchLocalRefs(context.Background(), remoteDir, backupDir, "") {
+	if !remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: remoteDir}, backupDir, "") {
 		t.Errorf("expected refs to match")
 	}
 }
@@ -70,7 +70,7 @@ func TestRemoteRefsMatchLocalRefsFalse(t *testing.T) {
 		t.Fatalf("commit: %v %s", err, out)
 	}
 
-	if remoteRefsMatchLocalRefs(context.Background(), remoteDir, backupDir, "") {
+	if remoteRefsMatchLocalRefs(context.Background(), gitRemote{address: remoteDir}, backupDir, "") {
 		t.Errorf("expected refs to differ")
 	}
 }

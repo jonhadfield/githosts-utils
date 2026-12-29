@@ -44,9 +44,6 @@ const (
 	ContentTypeJSON        = "application/json"
 	ContentTypeFormEncoded = "application/x-www-form-urlencoded"
 	ContentTypeAny         = "*/*"
-
-	// Logging
-	maxGitOutputLines = 50
 )
 
 var logger *log.Logger

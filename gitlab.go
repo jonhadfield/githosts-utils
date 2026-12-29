@@ -460,7 +460,7 @@ func (gl *GitLabHost) Backup() ProviderBackupResult {
 			DelayEnvVar:      gitlabEnvVarWorkerDelay,
 			Secrets:          []string{gl.Token},
 			SetupRepo: func(repo *repository) {
-				repo.URLWithToken = urlWithToken(repo.HTTPSUrl, gl.User.UserName+":"+stripTrailing(gl.Token, "\n"))
+				repo.Auth = BasicAuth{User: gl.User.UserName, Password: stripTrailing(gl.Token, "\n")}
 			},
 			EncryptionPassphrase: gl.EncryptionPassphrase,
 		}, jobs, results)

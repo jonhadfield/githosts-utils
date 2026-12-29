@@ -19,10 +19,7 @@ const (
 	// Forgejo cap it at the instance's MAX_RESPONSE_ITEMS, 50 by default, and
 	// the Link header is followed either way.
 	giteaListPageSize = 50
-	// giteaCloneUser is the username sent with a token over HTTPS. Backup
-	// puts the token in the URL as the username; Gitea and Forgejo also take a
-	// token as the password, in which case they ignore the username. Sending
-	// the token as the password keeps it out of the field callers tend to log.
+	// Gitea and Forgejo accept the token as the password.
 	giteaCloneUser = "token"
 )
 

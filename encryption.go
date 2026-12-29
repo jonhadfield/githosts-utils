@@ -13,10 +13,12 @@ import (
 	"gitlab.com/tozd/go/errors"
 )
 
+const privateFileMode = 0o600
+
 const encryptedBundleExtension = ".age"
 
 // encryptFile encrypts a file using age encryption with a passphrase
-func encryptFile(inputPath, outputPath, passphrase string) error {
+func encryptFile(inputPath, outputPath, passphrase string) (result error) {
 	if passphrase == "" {
 		return errors.New("passphrase cannot be empty")
 	}
@@ -35,11 +37,15 @@ func encryptFile(inputPath, outputPath, passphrase string) error {
 	defer inputFile.Close()
 
 	// Create output file
-	outputFile, err := os.Create(outputPath)
+	outputFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, privateFileMode)
 	if err != nil {
 		return errors.Errorf("failed to create output file: %s", err)
 	}
-	defer outputFile.Close()
+	defer func() {
+		if closeErr := outputFile.Close(); closeErr != nil && result == nil {
+			result = fmt.Errorf("close output file: %w", closeErr)
+		}
+	}()
 
 	// Create age encryptor
 	encryptor, err := age.Encrypt(outputFile, recipient)
@@ -61,7 +67,7 @@ func encryptFile(inputPath, outputPath, passphrase string) error {
 }
 
 // decryptFile decrypts a file using age encryption with a passphrase
-func decryptFile(inputPath, outputPath, passphrase string) error {
+func decryptFile(inputPath, outputPath, passphrase string) (result error) {
 	if passphrase == "" {
 		return errors.New("passphrase cannot be empty")
 	}
@@ -86,11 +92,15 @@ func decryptFile(inputPath, outputPath, passphrase string) error {
 	}
 
 	// Create output file
-	outputFile, err := os.Create(outputPath)
+	outputFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, privateFileMode)
 	if err != nil {
 		return errors.Errorf("failed to create output file: %s", err)
 	}
-	defer outputFile.Close()
+	defer func() {
+		if closeErr := outputFile.Close(); closeErr != nil && result == nil {
+			result = fmt.Errorf("close output file: %w", closeErr)
+		}
+	}()
 
 	// Copy decrypted content to output
 	if _, err = io.Copy(outputFile, decryptor); err != nil {

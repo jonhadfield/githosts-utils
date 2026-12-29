@@ -131,7 +131,7 @@ func TestGetRemoteRefs(t *testing.T) {
 		t.Fatalf("clone: %v %s", err, out)
 	}
 
-	refs, err := getRemoteRefs(context.Background(), remoteDir)
+	refs, err := getRemoteRefs(context.Background(), gitRemote{address: remoteDir})
 	if err != nil {
 		t.Fatalf("getRemoteRefs failed: %v", err)
 	}

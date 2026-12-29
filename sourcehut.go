@@ -496,27 +496,8 @@ func (sh *SourcehutHost) Backup() ProviderBackupResult {
 			DelayEnvVar:      envVarSourcehutWorkerDelay,
 			Secrets:          []string{sh.PersonalAccessToken},
 			SetupRepo: func(repo *repository) {
-				// Use HTTPS with token for SourceHut (no SSH due to firewall restrictions)
 				repo.HTTPSUrl = strings.TrimSuffix(repo.HTTPSUrl, "/")
-				// Try SourceHut-specific token format: just token as username with empty password
-				cleanToken := stripTrailing(sh.PersonalAccessToken, "\n")
-				httpsURL := repo.HTTPSUrl
-
-				// Try different SourceHut authentication formats
-				if strings.HasPrefix(httpsURL, "https://") {
-					urlPart := httpsURL[8:] // Remove "https://"
-					// Try token as username with empty password (SourceHut specific)
-					repo.URLWithToken = "https://" + cleanToken + ":@" + urlPart
-				} else {
-					// Fallback to standard method
-					repo.URLWithToken = urlWithToken(repo.HTTPSUrl, cleanToken)
-				}
-
-				repo.URLWithToken = strings.TrimSuffix(repo.URLWithToken, "/")
-
-				logger.Printf("SourceHut worker processing repo: %s", repo.Name)
-				logger.Printf("SourceHut worker base URL: %s", repo.HTTPSUrl)
-				logger.Printf("SourceHut worker using token auth format")
+				repo.Auth = sh.cloneAuth()
 			},
 			EncryptionPassphrase: sh.EncryptionPassphrase,
 		}, jobs, results)

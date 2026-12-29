@@ -5,14 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"gitlab.com/tozd/go/errors"
@@ -146,7 +144,7 @@ func auth(httpClient *retryablehttp.Client, key, secret string) (string, error) 
 
 	b, _, _, err := httpRequest(httpRequestInput{
 		client: httpClient,
-		url:    fmt.Sprintf("https://%s:%s@bitbucket.org/site/oauth2/access_token", key, secret),
+		url:    "https://bitbucket.org/site/oauth2/access_token",
 		method: http.MethodPost,
 		headers: http.Header{
 			"Host":            []string{"bitbucket.org"},
@@ -179,58 +177,7 @@ func auth(httpClient *retryablehttp.Client, key, secret string) (string, error) 
 			return "", errors.Errorf("failed to unmarshall bitbucket json error response: %s", err)
 		}
 
-		return "", errors.Errorf("failed to get bitbucket auth token: %s - %s", authErrResp.Error, authErrResp.ErrorDescription)
-	}
-
-	return authResp.AccessToken, nil
-}
-
-// auth gets the OAuth2 access token for Bitbucket using the provided key and secret
-//
-//nolint:unused // Kept for potential future use
-func (bb BitbucketHost) auth(key, secret string) (string, error) {
-	// Ensure the HTTP client has secure logging to prevent credential exposure
-	client := bb.HttpClient
-	if client.Logger != nil {
-		client.Logger = log.New(io.Discard, "", 0)
-	}
-
-	b, _, _, err := httpRequest(httpRequestInput{
-		client: client,
-		url:    fmt.Sprintf("https://%s:%s@bitbucket.org/site/oauth2/access_token", key, secret),
-		method: http.MethodPost,
-		headers: http.Header{
-			"Host":            []string{"bitbucket.org"},
-			HeaderContentType: []string{ContentTypeFormEncoded},
-			HeaderAccept:      []string{ContentTypeAny},
-		},
-		reqBody:           []byte("grant_type=client_credentials"),
-		basicAuthUser:     key,
-		basicAuthPassword: secret,
-		secrets:           []string{key, secret},
-		timeout:           defaultHttpRequestTimeout,
-	})
-	if err != nil {
-		return "", errors.Errorf("failed to get bitbucket auth token: %s", err)
-	}
-
-	bodyStr := string(bytes.ReplaceAll(b, []byte("\r"), []byte("\r\n")))
-
-	var authResp bitbucketAuthResponse
-
-	if err = json.Unmarshal([]byte(bodyStr), &authResp); err != nil {
-		return "", errors.Errorf("failed to unmarshall bitbucket json response: %s", err)
-	}
-
-	// check for any errors
-	if authResp.AccessToken == "" {
-		var authErrResp bitbucketAuthErrorResponse
-
-		if err = json.Unmarshal([]byte(bodyStr), &authErrResp); err != nil {
-			return "", errors.Errorf("failed to unmarshall bitbucket json error response: %s", err)
-		}
-
-		return "", errors.Errorf("failed to get bitbucket auth token: %s - %s", authErrResp.Error, authErrResp.ErrorDescription)
+		return "", errors.Errorf("failed to get bitbucket auth token: %s - %s", maskSecrets(authErrResp.Error, []string{key, secret}), maskSecrets(authErrResp.ErrorDescription, []string{key, secret}))
 	}
 
 	return authResp.AccessToken, nil
@@ -247,16 +194,6 @@ type bitbucketAuthResponse struct {
 	ExpiresIn    int    `json:"expires_in"`
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
-}
-
-//nolint:unused // Kept for potential future use
-func urlWithBasicAuth(httpsURL, user, password string) string {
-	parts := strings.SplitN(httpsURL, "//", urlProtocolParts)
-	if len(parts) != urlProtocolParts {
-		return httpsURL
-	}
-
-	return fmt.Sprintf("%s//%s:%s@%s", parts[0], user, password, parts[1])
 }
 
 // bitbucketAuthenticatedGet performs an authenticated GET request to the Bitbucket API,
@@ -463,7 +400,7 @@ func bitBucketWorker(config WorkerConfig, jobs <-chan repository, results chan<-
 		}
 
 		// Check if authentication was properly set up
-		if repo.URLWithBasicAuth == "" {
+		if repo.Auth.Password == "" {
 			logger.Printf("BitBucket clone: no authentication available for repository %s", repo.PathWithNameSpace)
 			results <- repoBackupResult(repo, errors.New("no authentication available for cloning"))
 
@@ -533,7 +470,7 @@ func (bb BitbucketHost) Backup() ProviderBackupResult {
 
 					return
 				}
-				repo.URLWithBasicAuth = urlWithBasicAuthURL(repo.HTTPSUrl, cloneAuth.User, cloneAuth.Password)
+				repo.Auth = cloneAuth
 			},
 			EncryptionPassphrase: bb.EncryptionPassphrase,
 		}, jobs, results)

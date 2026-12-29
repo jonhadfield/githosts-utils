@@ -805,7 +805,7 @@ func (gh *GitHubHost) Backup() ProviderBackupResult {
 			DelayEnvVar:      githubEnvVarWorkerDelay,
 			Secrets:          []string{gh.Token},
 			SetupRepo: func(repo *repository) {
-				repo.URLWithToken = urlWithToken(repo.HTTPSUrl, stripTrailing(gh.Token, "\n"))
+				repo.Auth = gh.cloneAuth()
 			},
 			EncryptionPassphrase: gh.EncryptionPassphrase,
 		}, jobs, results)

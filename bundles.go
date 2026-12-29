@@ -22,15 +22,12 @@ import (
 )
 
 const (
-	bundleExtension      = ".bundle"
-	lfsArchiveExtension  = ".lfs.tar.gz"
-	manifestExtension    = ".manifest"
-	lfsManifestExtension = ".lfs.manifest"
-	// invalidBundleStringCheck checks for a portion of the following in the command output
-	// to determine if valid: "does not look like a v2 or v3 bundle file".
-	invalidBundleStringCheck = "does not look like"
-	bundleTimestampChars     = 14
-	minBundleFileNameTokens  = 3
+	bundleExtension         = ".bundle"
+	lfsArchiveExtension     = ".lfs.tar.gz"
+	manifestExtension       = ".manifest"
+	lfsManifestExtension    = ".lfs.manifest"
+	bundleTimestampChars    = 14
+	minBundleFileNameTokens = 3
 )
 
 func getLatestBundlePath(backupPath string) (string, error) {
@@ -45,35 +42,7 @@ func getLatestBundlePath(backupPath string) (string, error) {
 		return "", errors.New("no valid bundle files found in path")
 	}
 
-	// get timestamps in filenames for sorting
-	fNameTimes := map[string]int{}
-
-	for _, f := range bFiles {
-		var ts int
-
-		if ts, err = getTimeStampPartFromFileName(f.info.Name()); err == nil {
-			fNameTimes[f.info.Name()] = ts
-
-			continue
-		}
-	}
-
-	type kv struct {
-		Key   string
-		Value int
-	}
-
-	ss := make([]kv, 0, len(fNameTimes))
-
-	for k, v := range fNameTimes {
-		ss = append(ss, kv{k, v})
-	}
-
-	sort.Slice(ss, func(i, j int) bool {
-		return ss[i].Value > ss[j].Value
-	})
-
-	return filepath.Join(backupPath, ss[0].Key), nil
+	return filepath.Join(backupPath, bFiles[len(bFiles)-1].info.Name()), nil
 }
 
 func getBundleRefs(ctx context.Context, bundlePath string) (gitRefs, error) {
@@ -151,105 +120,91 @@ func lfsArchiveExistsForLatestBundle(backupPath, repoName string) (bool, error) 
 	return false, nil
 }
 
-func getLatestBundleRefs(ctx context.Context, backupPath, encryptionPassphrase string) (gitRefs, error) {
-	// if we encounter an invalid bundle, then we need to repeat until we find a valid one or run out
-	for {
-		path, err := getLatestBundlePath(backupPath)
-		if err != nil {
-			// If no valid bundles found (e.g., all have invalid timestamps),
-			// return nil refs which will cause remoteRefsMatchLocalRefs to return false
-			// and allow the backup to proceed
-			if strings.Contains(err.Error(), "no valid bundle files found") {
-				logger.Printf("no valid bundles found for ref comparison: %s", err)
+func getLatestBundleRefs(ctx context.Context, backupPath, passphrase string) (gitRefs, error) {
+	files, err := getBundleFiles(backupPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	path := filepath.Join(backupPath, files[len(files)-1].info.Name())
+	if !isEncryptedBundle(path) {
+		// An encryption transition must not be skipped.
+		if passphrase != "" {
+			return nil, nil
+		}
 
-				return nil, nil
-			}
-
+		return verifiedBundleRefs(ctx, path)
+	}
+	if passphrase == "" {
+		return nil, errors.New("encrypted bundle found but no passphrase provided")
+	}
+	manifest, err := readBundleManifestWithPassphrase(path, passphrase)
+	if err == nil && manifest != nil && manifest.EncryptedHash != "" && len(manifest.GitRefs) > 0 {
+		if err := checkEncryptedHash(path, manifest); err != nil {
 			return nil, err
 		}
 
-		// Check if this is an encrypted bundle
-		//nolint:nestif // complex encryption logic requires nested conditions
-		if isEncryptedBundle(path) {
-			// For encrypted bundles, try to read refs from manifest if passphrase is available
-			if encryptionPassphrase == "" {
-				// No passphrase provided but bundle is encrypted - force creation of unencrypted bundle
-				return nil, fmt.Errorf("encrypted bundle found but no passphrase provided - will create unencrypted bundle")
-			}
-
-			// Try to read refs from encrypted manifest
-			manifest, manifestErr := readBundleManifestWithPassphrase(path, encryptionPassphrase)
-			if manifestErr == nil && manifest != nil && len(manifest.GitRefs) > 0 {
-				// Successfully read refs from encrypted manifest
-				return manifest.GitRefs, nil
-			}
-
-			// If manifest reading fails, fall back to decrypting bundle and reading refs directly
-			logger.Printf("could not read refs from encrypted manifest for %s, will decrypt bundle temporarily", path)
-
-			// Create temporary file for decryption
-			tempFile, tempErr := os.CreateTemp("", "bundle-decrypt-*.bundle")
-			if tempErr != nil {
-				return nil, fmt.Errorf("failed to create temp file for bundle decryption: %w", tempErr)
-			}
-			tempPath := tempFile.Name()
-			tempFile.Close()
-			defer os.Remove(tempPath)
-
-			// Decrypt the bundle temporarily
-			if decryptErr := decryptFile(path, tempPath, encryptionPassphrase); decryptErr != nil {
-				return nil, fmt.Errorf("failed to decrypt bundle for ref reading: %w", decryptErr)
-			}
-
-			// Read refs from decrypted bundle
-			if refs, refsErr := getBundleRefs(ctx, tempPath); refsErr == nil {
-				return refs, nil
-			} else {
-				// Check if it's an invalid bundle
-				if strings.Contains(refsErr.Error(), invalidBundleStringCheck) {
-					// rename the invalid bundle
-					logger.Printf("renaming invalid encrypted bundle to %s.invalid", path)
-
-					if err = os.Rename(path, path+".invalid"); err != nil {
-						// failed to rename, meaning a filesystem or permissions issue
-						return nil, fmt.Errorf("failed to rename invalid bundle %w", err)
-					}
-
-					// invalid bundle rename, so continue to check for the next latest bundle
-					continue
-				}
-
-				return nil, refsErr
-			}
-		} else {
-			// Unencrypted bundle - use existing logic
-			var refs gitRefs
-
-			if refs, err = getBundleRefs(ctx, path); err != nil {
-				// failed to get refs
-				if strings.Contains(err.Error(), invalidBundleStringCheck) {
-					// rename the invalid bundle
-					logger.Printf("renaming invalid bundle to %s.invalid", path)
-
-					if err = os.Rename(path, path+".invalid"); err != nil {
-						// failed to rename, meaning a filesystem or permissions issue
-						return nil, fmt.Errorf("failed to rename invalid bundle %w", err)
-					}
-
-					// invalid bundle rename, so continue to check for the next latest bundle
-					continue
-				}
-
-				return nil, fmt.Errorf("failed to read bundle %w", err)
-			}
-
-			// otherwise return the refs
-			return refs, nil
-		}
+		return manifest.GitRefs, nil
 	}
+
+	// Legacy manifests have no ciphertext digest. Missing or unreadable
+	// manifests can also be recovered by checking the bundle itself.
+	dir, err := os.MkdirTemp("", "bundle-decrypt-*")
+	if err != nil {
+		return nil, fmt.Errorf("create decryption directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	plain := filepath.Join(dir, "backup.bundle")
+	if err := decryptFile(path, plain, passphrase); err != nil {
+		return nil, fmt.Errorf("failed to decrypt bundle: %w", err)
+	}
+
+	return verifiedBundleRefs(ctx, plain)
+}
+
+func checkEncryptedHash(path string, manifest *BundleManifest) error {
+	digest, err := getSHA2Hash(path)
+	if err != nil {
+		return err
+	}
+	if manifest.EncryptedHash != hex.EncodeToString(digest) {
+		return errors.New("encrypted bundle checksum mismatch")
+	}
+
+	return nil
+}
+
+// list-heads only reads the header. Restore into an empty mirror so Git has
+// to index the complete pack without borrowing objects from the source.
+func verifiedBundleRefs(ctx context.Context, path string) (gitRefs, error) {
+	refs, err := getBundleRefs(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "bundle-check-*")
+	if err != nil {
+		return nil, fmt.Errorf("create verification directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	clone := exec.CommandContext(ctx, "git", "clone", "--mirror", "--", path, dir)
+	if out, err := clone.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("restore bundle: %w: %s", err, parseGitError(out))
+	}
+	check := exec.CommandContext(ctx, "git", "-C", dir, "fsck", "--full", "--no-dangling")
+	if out, err := check.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("verify bundle: %w: %s", err, parseGitError(out))
+	}
+
+	return refs, nil
 }
 
 func createBundle(ctx context.Context, logLevel int, workingPath string, repo repository, encryptionPassphrase string) errors.E {
+	return createBundleAt(ctx, logLevel, workingPath, repo, getTimestamp(), encryptionPassphrase)
+}
+
+func createBundleAt(ctx context.Context, logLevel int, workingPath string, repo repository, timestamp, encryptionPassphrase string) errors.E {
 	objectsPath := filepath.Join(workingPath, "objects")
 
 	dirs, readErr := os.ReadDir(objectsPath)
@@ -266,7 +221,6 @@ func createBundle(ctx context.Context, logLevel int, workingPath string, repo re
 		return errors.Errorf("%s is empty", repo.PathWithNameSpace)
 	}
 
-	timestamp := getTimestamp()
 	backupFile := repo.Name + "." + timestamp + bundleExtension
 	// Create bundle in working directory first
 	workingBundlePath := filepath.Join(workingPath, backupFile)
@@ -291,53 +245,30 @@ func createBundle(ctx context.Context, logLevel int, workingPath string, repo re
 		logger.Printf("git bundle create time for %s %s: %s", repo.Domain, repo.Name, time.Since(startBundle).String())
 	}
 
-	// Encrypt the bundle if a passphrase is provided
-	//nolint:nestif // encryption logic requires nested conditions for proper error handling
-	if encryptionPassphrase != "" {
-		// Create manifest file in working directory (only for encrypted bundles)
-		if manifestErr := createBundleManifest(ctx, workingBundlePath, timestamp); manifestErr != nil {
-			logger.Printf("warning: failed to create manifest for bundle %s: %s", backupFile, manifestErr)
-			// Don't fail the bundle creation if manifest fails
-		}
-
-		encryptedBundlePath := workingBundlePath + encryptedBundleExtension
-		logger.Printf("encrypting bundle: %s", backupFile)
-
-		if err := encryptFile(workingBundlePath, encryptedBundlePath, encryptionPassphrase); err != nil {
-			return errors.Errorf("failed to encrypt bundle: %s", err)
-		}
-
-		// Remove the unencrypted bundle after successful encryption
-		if err := os.Remove(workingBundlePath); err != nil {
-			logger.Printf("warning: failed to remove unencrypted bundle: %s", err)
-			// Don't fail - we have the encrypted version
-		}
-
-		// Also encrypt the manifest if it exists
-		manifestPath := strings.TrimSuffix(workingBundlePath, bundleExtension) + manifestExtension
-		if _, err := os.Stat(manifestPath); err == nil {
-			encryptedManifestPath := manifestPath + encryptedBundleExtension
-			if err := encryptFile(manifestPath, encryptedManifestPath, encryptionPassphrase); err != nil {
-				logger.Printf("warning: failed to encrypt manifest: %s", err)
-				// Don't fail the bundle creation if manifest encryption fails
-			} else {
-				// Remove unencrypted manifest after successful encryption
-				if err := os.Remove(manifestPath); err != nil {
-					logger.Printf("warning: failed to remove unencrypted manifest: %s", err)
-				}
-			}
-		}
+	if _, err := verifiedBundleRefs(ctx, workingBundlePath); err != nil {
+		return errors.Wrap(err, "checking new bundle")
+	}
+	if encryptionPassphrase == "" {
+		return nil
+	}
+	if err := encryptFile(workingBundlePath, workingBundlePath+encryptedBundleExtension, encryptionPassphrase); err != nil {
+		return errors.Wrap(err, "encrypt bundle")
+	}
+	if err := createBundleManifest(ctx, workingBundlePath, timestamp); err != nil {
+		return errors.Wrap(err, "create bundle manifest")
+	}
+	manifest := strings.TrimSuffix(workingBundlePath, bundleExtension) + manifestExtension
+	if err := encryptFile(manifest, manifest+encryptedBundleExtension, encryptionPassphrase); err != nil {
+		return errors.Wrap(err, "encrypt bundle manifest")
+	}
+	if err := os.Remove(manifest); err != nil {
+		return errors.Wrap(err, "remove plaintext manifest")
+	}
+	if err := os.Remove(workingBundlePath); err != nil {
+		return errors.Wrap(err, "remove plaintext bundle")
 	}
 
 	return nil
-}
-
-func createLFSArchive(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, encryptionPassphrase string) errors.E {
-	return writeLFSArchive(ctx, logLevel, workingPath, backupPath, repo, getTimestamp(), encryptionPassphrase)
-}
-
-func createLFSArchiveWithTimestamp(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, timestamp string, encryptionPassphrase string) errors.E {
-	return writeLFSArchive(ctx, logLevel, workingPath, backupPath, repo, timestamp, encryptionPassphrase)
 }
 
 func writeLFSArchive(ctx context.Context, logLevel int, workingPath, backupPath string, repo repository, timestamp, encryptionPassphrase string) errors.E {
@@ -374,29 +305,30 @@ func writeLFSArchive(ctx context.Context, logLevel int, workingPath, backupPath 
 		return nil
 	}
 
-	if manifestErr := createLFSManifest(archiveFilePath, timestamp); manifestErr != nil {
-		logger.Printf("warning: failed to create manifest for LFS archive %s: %s", archiveFile, manifestErr)
+	if err := encryptLFSArchive(archiveFilePath, archiveFilePath, timestamp, encryptionPassphrase); err != nil {
+		return err
 	}
-
-	encryptedArchivePath := archiveFilePath + encryptedBundleExtension
-	logger.Printf("encrypting LFS archive: %s", archiveFile)
-
-	if err := encryptFile(archiveFilePath, encryptedArchivePath, encryptionPassphrase); err != nil {
-		return errors.Errorf("failed to encrypt LFS archive: %s", err)
-	}
-
 	if err := os.Remove(archiveFilePath); err != nil {
-		logger.Printf("warning: failed to remove unencrypted LFS archive: %s", err)
+		return errors.Wrap(err, "remove plaintext LFS archive")
 	}
 
-	manifestPath := strings.TrimSuffix(archiveFilePath, lfsArchiveExtension) + lfsManifestExtension
-	if _, err := os.Stat(manifestPath); err == nil {
-		encryptedManifestPath := manifestPath + encryptedBundleExtension
-		if err := encryptFile(manifestPath, encryptedManifestPath, encryptionPassphrase); err != nil {
-			logger.Printf("warning: failed to encrypt LFS manifest: %s", err)
-		} else if err := os.Remove(manifestPath); err != nil {
-			logger.Printf("warning: failed to remove unencrypted LFS manifest: %s", err)
-		}
+	return nil
+}
+
+// During migration source is a retained archive. Write only to staging.
+func encryptLFSArchive(source, dest, timestamp, passphrase string) errors.E {
+	if err := encryptFile(source, dest+encryptedBundleExtension, passphrase); err != nil {
+		return errors.Wrap(err, "encrypt LFS archive")
+	}
+	if err := writeLFSManifest(source, dest, timestamp); err != nil {
+		return errors.Wrap(err, "create LFS manifest")
+	}
+	manifest := strings.TrimSuffix(dest, lfsArchiveExtension) + lfsManifestExtension
+	if err := encryptFile(manifest, manifest+encryptedBundleExtension, passphrase); err != nil {
+		return errors.Wrap(err, "encrypt LFS manifest")
+	}
+	if err := os.Remove(manifest); err != nil {
+		return errors.Wrap(err, "remove plaintext LFS manifest")
 	}
 
 	return nil
@@ -448,6 +380,9 @@ func cleanupInvalidBundles(backupPath string) {
 	}
 
 	for _, f := range files {
+		if !f.Type().IsRegular() {
+			continue
+		}
 		name := f.Name()
 
 		// Skip already marked invalid files
@@ -490,6 +425,9 @@ func getBundleFiles(backupPath string) (bundleFiles, error) {
 	var bfs bundleFiles
 
 	for _, f := range files {
+		if !f.Type().IsRegular() {
+			continue
+		}
 		name := f.Name()
 		// Skip already marked invalid files
 		if strings.HasSuffix(name, ".invalid") {
@@ -543,89 +481,48 @@ func getBundleFiles(backupPath string) (bundleFiles, error) {
 }
 
 func pruneBackups(backupPath string, keep int) errors.E {
-	files, readErr := os.ReadDir(backupPath)
-	if readErr != nil {
-		return errors.Wrap(readErr, "backup path read failed")
+	files, err := getBundleFiles(backupPath)
+	if err != nil {
+		return errors.Wrap(err, "listing backups for retention")
+	}
+	if keep <= 0 || len(files) <= keep {
+		return nil
+	}
+	for _, file := range files[:len(files)-keep] {
+		if err := removeBundleSet(filepath.Join(backupPath, file.info.Name())); err != nil {
+			return errors.Wrap(err, "pruning backup")
+		}
 	}
 
-	if len(files) > 0 {
-		logger.Printf("pruning %s to keep %d newest only", backupPath, keep)
+	return nil
+}
+
+// A snapshot is identified by repository, timestamp and encryption mode.
+// Never sweep the directory or guess which snapshot an older, differently
+// timestamped LFS archive belongs to.
+func removeBundleSet(path string) error {
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove bundle: %w", err)
 	}
-
-	var bfs bundleFiles
-
-	for _, f := range files {
-		// Skip already marked invalid files
-		if strings.HasSuffix(f.Name(), ".invalid") {
+	base := snapshotBase(path)
+	suffix := ""
+	if isEncryptedBundle(path) {
+		suffix = encryptedBundleExtension
+	}
+	for _, ext := range []string{manifestExtension, lfsArchiveExtension, lfsManifestExtension} {
+		companion := base + ext + suffix
+		info, err := os.Lstat(companion)
+		if os.IsNotExist(err) {
 			continue
 		}
-
-		name := f.Name()
-		// Check for both regular and encrypted bundles
-		isBundleFile := strings.HasSuffix(name, bundleExtension)
-		isEncryptedBundleFile := strings.HasSuffix(name, bundleExtension+encryptedBundleExtension)
-
-		if !isBundleFile && !isEncryptedBundleFile {
-			// no need to mention skipping lfs archives, as they are not bundles
-			if !strings.HasSuffix(name, lfsArchiveExtension) &&
-				!strings.HasSuffix(name, lfsArchiveExtension+encryptedBundleExtension) &&
-				!strings.HasSuffix(name, manifestExtension) &&
-				!strings.HasSuffix(name, manifestExtension+encryptedBundleExtension) &&
-				!strings.HasSuffix(name, lfsManifestExtension) &&
-				!strings.HasSuffix(name, lfsManifestExtension+encryptedBundleExtension) {
-				logger.Printf("skipping non bundle, non lfs, and non-manifest archive file '%s'", name)
-			}
-
-			continue
-		}
-
-		var ts time.Time
-
-		// For encrypted bundles, we need to get the timestamp from the original bundle name
-		bundleName := name
-		if isEncryptedBundleFile {
-			bundleName = getOriginalBundleName(name)
-		}
-
-		ts, err := timeStampFromBundleName(bundleName)
 		if err != nil {
-			// Bundle has invalid date - rename it during pruning
-			logger.Printf("bundle '%s' has invalid timestamp during pruning, marking as invalid: %s", name, err)
-			if renameErr := renameBundleAsInvalid(backupPath, name); renameErr != nil {
-				logger.Printf("failed to rename invalid bundle '%s': %s", name, renameErr)
-				// Even if rename fails, skip this bundle to avoid blocking the process
+			return fmt.Errorf("inspect backup companion: %w", err)
+		}
+		if info.Mode().IsRegular() {
+			if err := os.Remove(companion); err != nil {
+				return fmt.Errorf("remove backup companion: %w", err)
 			}
-
-			continue
 		}
-
-		var info os.FileInfo
-
-		info, infoErr := f.Info()
-		if infoErr != nil {
-			return errors.Wrap(infoErr, "failed to get file info")
-		}
-
-		bfs = append(bfs, bundleFile{
-			info:    info,
-			created: ts,
-		})
-	}
-
-	sort.Sort(bfs)
-
-	firstFilesToDelete := len(bfs) - keep
-
-	for x, f := range files {
-		if x < firstFilesToDelete {
-			if removeErr := os.Remove(filepath.Join(backupPath, f.Name())); removeErr != nil {
-				return errors.Wrap(removeErr, "failed to remove file")
-			}
-
-			continue
-		}
-
-		break
 	}
 
 	return nil
@@ -643,6 +540,10 @@ func (b bundleFiles) Len() int {
 }
 
 func (b bundleFiles) Less(i, j int) bool {
+	if b[i].created.Equal(b[j].created) {
+		return b[i].info.Name() < b[j].info.Name()
+	}
+
 	return b[i].created.Before(b[j].created)
 }
 
@@ -698,20 +599,6 @@ func filesIdentical(path1, path2 string) bool {
 		return false
 	}
 
-	// Try to use manifests for comparison if these are encrypted bundle files
-	// (manifests are only created for encrypted bundles)
-	if strings.HasSuffix(path1, bundleExtension+encryptedBundleExtension) &&
-		strings.HasSuffix(path2, bundleExtension+encryptedBundleExtension) {
-		manifest1, _ := readBundleManifest(path1)
-		manifest2, _ := readBundleManifest(path2)
-
-		// If both manifests exist and have hashes, use them for comparison
-		if manifest1 != nil && manifest2 != nil &&
-			manifest1.BundleHash != "" && manifest2.BundleHash != "" {
-			return manifest1.BundleHash == manifest2.BundleHash
-		}
-	}
-
 	// Fall back to computing hashes directly
 	latestBundleHash, latestHashErr := getSHA2Hash(path1)
 	if latestHashErr != nil {
@@ -730,179 +617,41 @@ func filesIdentical(path1, path2 string) bool {
 	return reflect.DeepEqual(latestBundleHash, previousBundleHash)
 }
 
-// checkBundleIsDuplicate checks if the bundle in workingPath is identical to the latest bundle in backupPath
-// Returns the bundle filename from workingPath, whether it's a duplicate, and whether to replace existing with encrypted
-func checkBundleIsDuplicate(workingPath, backupPath, encryptionPassphrase string) (string, bool, bool, error) {
-	// Find the bundle file in working directory (could be encrypted or not)
-	workingFiles, err := os.ReadDir(workingPath)
+// Compare only against the exact snapshot selected before starting this
+// backup. A stale manifest must never cause a fresh bundle to be discarded.
+func checkBundleIsDuplicate(current, previous, passphrase string) (duplicate, replace bool, err error) {
+	if previous == "" {
+		return false, false, nil
+	}
+	if !isEncryptedBundle(current) {
+		return !isEncryptedBundle(previous) && filesIdentical(current, previous), false, nil
+	}
+	if !isEncryptedBundle(previous) {
+		same, err := compareEncryptedWithPlain(current, previous, passphrase)
+
+		return same, same, err
+	}
+	old, err := readBundleManifestWithPassphrase(previous, passphrase)
 	if err != nil {
-		return "", false, false, fmt.Errorf("failed to read working directory: %w", err)
+		logger.Printf("previous manifest unavailable, keeping new backup: %s", err)
+
+		return false, false, nil
 	}
-
-	var workingBundleFile string
-	var workingIsEncrypted bool
-	for _, f := range workingFiles {
-		name := f.Name()
-		if strings.HasSuffix(name, bundleExtension+encryptedBundleExtension) {
-			workingBundleFile = name
-			workingIsEncrypted = true
-
-			break
-		} else if strings.HasSuffix(name, bundleExtension) {
-			workingBundleFile = name
-			workingIsEncrypted = false
-			// Don't break - prefer encrypted if both exist
-		}
+	if old == nil || old.BundleHash == "" || old.EncryptedHash == "" {
+		return false, false, nil
 	}
+	if hashErr := checkEncryptedHash(previous, old); hashErr != nil {
+		logger.Printf("previous encrypted bundle failed integrity check, keeping new backup: %s", hashErr)
 
-	if workingBundleFile == "" {
-		return "", false, false, errors.New("no bundle file found in working directory")
+		return false, false, nil
 	}
-
-	workingBundlePath := filepath.Join(workingPath, workingBundleFile)
-
-	// Check if backup directory exists and has bundles
-	if !dirHasBundles(backupPath) {
-		// No existing bundles, so this is not a duplicate
-
-		return workingBundleFile, false, false, nil
-	}
-
-	// Get the latest bundle in backup directory
-	latestBackupPath, err := getLatestBundlePath(backupPath)
+	fresh, err := readBundleManifestWithPassphrase(current, passphrase)
 	if err != nil {
-		// If we can't find a valid latest bundle (e.g., all have invalid timestamps),
-		// treat this as having no existing bundles - not a duplicate
-		logger.Printf("could not find valid bundle for comparison: %s", err)
-
-		return workingBundleFile, false, false, nil
+		return false, false, err
 	}
 
-	backupIsEncrypted := isEncryptedBundle(latestBackupPath)
-
-	// Determine if bundles are identical
-	var isDuplicate bool
-
-	var shouldReplace bool
-
-	// Case 1: Both encrypted - try manifest comparison first, then file comparison
-	//nolint:gocritic,nestif // ifElseChain and nesting are clearer for these encryption scenarios
-	if workingIsEncrypted && backupIsEncrypted {
-		// Try to use manifest files for comparison if they exist
-		workingManifest, _ := readBundleManifestWithPassphrase(workingBundlePath, encryptionPassphrase)
-		backupManifest, _ := readBundleManifestWithPassphrase(latestBackupPath, encryptionPassphrase)
-
-		if workingManifest != nil && backupManifest != nil &&
-			workingManifest.BundleHash != "" && backupManifest.BundleHash != "" {
-			isDuplicate = workingManifest.BundleHash == backupManifest.BundleHash
-		} else {
-			// Fall back to file comparison if manifests are not available
-			isDuplicate = filesIdentical(workingBundlePath, latestBackupPath)
-		}
-		shouldReplace = false
-	} else if workingIsEncrypted && !backupIsEncrypted {
-		// Case 2: Working is encrypted, backup is not encrypted
-		// Need to decrypt working bundle to compare
-		if encryptionPassphrase != "" {
-			identical, err := compareEncryptedWithPlain(workingBundlePath, latestBackupPath, encryptionPassphrase)
-			if err != nil {
-				logger.Printf("warning: failed to compare encrypted with plain bundle: %s", err)
-				isDuplicate = false
-			} else {
-				isDuplicate = identical
-			}
-			// If identical, we should replace the unencrypted with encrypted
-			shouldReplace = isDuplicate
-		} else {
-			// Can't decrypt to compare, assume not duplicate
-			isDuplicate = false
-			shouldReplace = false
-		}
-	} else if !workingIsEncrypted && backupIsEncrypted {
-		// Case 3: Working is not encrypted, backup is encrypted
-		// This shouldn't happen in normal flow (we encrypted in createBundle)
-		// but handle it anyway - can't compare without passphrase
-		isDuplicate = false
-		shouldReplace = false
-	} else {
-		// Case 4: Both unencrypted - direct file comparison
-		// No manifests are created for unencrypted bundles
-		isDuplicate = filesIdentical(workingBundlePath, latestBackupPath)
-		shouldReplace = false
-	}
-
-	if isDuplicate {
-		if shouldReplace {
-			logger.Printf("bundle content unchanged but will replace unencrypted with encrypted version: %s",
-				filepath.Base(latestBackupPath))
-		} else {
-			logger.Printf("no change since previous bundle: %s", filepath.Base(latestBackupPath))
-		}
-	}
-
-	return workingBundleFile, isDuplicate, shouldReplace, nil
+	return fresh != nil && fresh.BundleHash == old.BundleHash, false, nil
 }
-
-// func removeBundleIfDuplicate(dir string) bool {
-//	files, err := getBundleFiles(dir)
-//	if err != nil {
-//		logger.Println(err)
-//
-//		return false
-//	}
-//
-//	if len(files) == 1 {
-//		return false
-//	}
-//	// get timestamps in filenames for sorting
-//	fNameTimes := map[string]int{}
-//
-//	for _, f := range files {
-//		var ts int
-//		if ts, err = getTimeStampPartFromFileName(f.info.Name()); err == nil {
-//			fNameTimes[f.info.Name()] = ts
-//		}
-//	}
-//
-//	type kv struct {
-//		Key   string
-//		Value int
-//	}
-//
-//	ss := make([]kv, 0, len(fNameTimes))
-//
-//	for k, v := range fNameTimes {
-//		ss = append(ss, kv{k, v})
-//	}
-//
-//	sort.Slice(ss, func(i, j int) bool {
-//		return ss[i].Value > ss[j].Value
-//	})
-//
-//	latestBundleFilePath := filepath.Join(dir, ss[0].Key)
-//	previousBundleFilePath := filepath.Join(dir, ss[1].Key)
-//
-//	if filesIdentical(latestBundleFilePath, previousBundleFilePath) {
-//		logger.Printf("no change since previous bundle: %s", ss[1].Key)
-//		logger.Printf("deleting duplicate bundle: %s", ss[0].Key)
-//
-//		if deleteFile(filepath.Join(dir, ss[0].Key)) != nil {
-//			logger.Println("failed to remove duplicate bundle")
-//		}
-//
-//		return false
-//	}
-//
-// 	return true
-// }
-
-// func deleteFile(path string) error {
-//	if err := os.Remove(path); err != nil {
-//		return errors.Wrap(err, "failed to remove file")
-//	}
-//
-//	return nil
-//}
 
 func getSHA2Hash(filePath string) ([]byte, error) {
 	var result []byte
@@ -939,56 +688,11 @@ func getFileSize(path string) int64 {
 
 // BundleManifest represents the metadata for a bundle
 type BundleManifest struct {
-	CreationTime string            `json:"creation_time"`
-	BundleHash   string            `json:"bundle_hash"`
-	BundleFile   string            `json:"bundle_file"`
-	GitRefs      map[string]string `json:"git_refs"`
-}
-
-// readBundleManifest reads a bundle manifest file and returns the manifest data
-func readBundleManifest(bundlePath string) (*BundleManifest, error) {
-	var manifestPath string
-
-	// Handle encrypted bundles
-	if isEncryptedBundle(bundlePath) {
-		// For encrypted bundles, the manifest is also encrypted
-		// e.g., test-repo.20250920100845.bundle.age -> test-repo.20250920100845.manifest.age
-		originalBundlePath := getOriginalBundleName(bundlePath)
-		manifestPath = strings.TrimSuffix(originalBundlePath, bundleExtension) + manifestExtension + encryptedBundleExtension
-	} else {
-		// For regular bundles
-		manifestPath = strings.TrimSuffix(bundlePath, bundleExtension) + manifestExtension
-	}
-
-	// Check if manifest file exists
-	if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
-		return nil, nil // No manifest file exists
-	}
-
-	var manifestData []byte
-	var err error
-
-	// If it's an encrypted manifest, we need the passphrase to decrypt it
-	if strings.HasSuffix(manifestPath, encryptedBundleExtension) {
-		// For encrypted manifests, we can't read them without the passphrase
-		// This function doesn't have access to the passphrase, so return nil
-		// The caller should handle encrypted manifests separately if needed
-		return nil, nil
-	}
-
-	// Read the manifest file
-	manifestData, err = os.ReadFile(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read manifest file: %w", err)
-	}
-
-	// Unmarshal the JSON
-	var manifest BundleManifest
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal manifest: %w", err)
-	}
-
-	return &manifest, nil
+	CreationTime  string            `json:"creation_time"`
+	BundleHash    string            `json:"bundle_hash"`
+	EncryptedHash string            `json:"encrypted_hash,omitempty"`
+	BundleFile    string            `json:"bundle_file"`
+	GitRefs       map[string]string `json:"git_refs"`
 }
 
 // readBundleManifestWithPassphrase reads a bundle manifest file, decrypting if necessary
@@ -1085,6 +789,12 @@ func createBundleManifest(ctx context.Context, bundlePath, timestamp string) err
 		GitRefs:      refs,
 	}
 
+	// Bind the cached refs to the exact bytes stored on disk.
+	if digest, hashErr := getSHA2Hash(bundlePath + encryptedBundleExtension); hashErr == nil {
+		manifest.EncryptedHash = hex.EncodeToString(digest)
+	} else if !errors.Is(hashErr, os.ErrNotExist) {
+		return fmt.Errorf("hash encrypted bundle: %w", hashErr)
+	}
 	// Marshal to JSON
 	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -1111,8 +821,12 @@ type LFSManifest struct {
 
 // createLFSManifest creates a manifest file for the LFS archive with metadata
 func createLFSManifest(archivePath, timestamp string) error {
+	return writeLFSManifest(archivePath, archivePath, timestamp)
+}
+
+func writeLFSManifest(source, archivePath, timestamp string) error {
 	// Get the hash of the archive file
-	hashBytes, err := getSHA2Hash(archivePath)
+	hashBytes, err := getSHA2Hash(source)
 	if err != nil {
 		return fmt.Errorf("failed to get archive hash: %w", err)
 	}

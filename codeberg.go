@@ -523,7 +523,7 @@ func (cb *CodebergHost) Backup() ProviderBackupResult {
 			DelayEnvVar:      codebergEnvVarWorkerDelay,
 			Secrets:          []string{cb.Token},
 			SetupRepo: func(repo *repository) {
-				repo.URLWithToken = urlWithToken(repo.HTTPSUrl, cb.Token)
+				repo.Auth = cb.apiLister().cloneAuth()
 			},
 			EncryptionPassphrase: cb.EncryptionPassphrase,
 		}, jobs, results)

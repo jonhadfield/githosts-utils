@@ -21,7 +21,7 @@ func requireListedCloneable(t *testing.T, repo Repository) {
 	require.NotEmpty(t, repo.Auth.User)
 	require.NotEmpty(t, repo.Auth.Password)
 
-	refs, err := getRemoteRefs(context.Background(), urlWithBasicAuthURL(repo.CloneURL, repo.Auth.User, repo.Auth.Password))
+	refs, err := getRemoteRefs(context.Background(), gitRemote{address: repo.CloneURL, auth: repo.Auth})
 	require.NoError(t, err, "listed credentials should read %s", repo.PathWithNamespace)
 	require.NotEmpty(t, refs)
 }
@@ -132,7 +132,7 @@ func TestSourcehutListerIntegration(t *testing.T) {
 	require.Equal(t, sourcehutDomain, public.Domain)
 	require.NotContains(t, public.CloneURL, "@", "clone URL must not carry credentials")
 
-	refs, err := getRemoteRefs(ctx, urlWithBasicAuthURL(public.CloneURL, public.Auth.User, public.Auth.Password))
+	refs, err := getRemoteRefs(ctx, gitRemote{address: public.CloneURL, auth: public.Auth})
 	require.NoError(t, err, "listed credentials should read %s", public.PathWithNamespace)
 	require.NotEmpty(t, refs)
 

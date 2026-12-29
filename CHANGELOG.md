@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Prune expired bundles and matching manifests and LFS archives by timestamp. Preserve unrelated files.
+- Use private, temporary mirrors and keep credentials out of Git URLs and clone errors.
+- Honour `BUNDLE_PASSPHRASE` when the host has no explicit passphrase. Apply encryption changes even when remote refs are unchanged.
+- Check bundle restores and encrypted checksums before reuse. Stage matching files together and publish the bundle before retiring its predecessor.
+
 ## v2.3.6
 
 ### Fixed

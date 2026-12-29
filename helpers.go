@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	backupDirMode = 0o755
+	backupDirMode = 0o700
 	lenSecretMask = 5
 	// Error message limits
 	maxErrorLines = 5
@@ -274,6 +274,13 @@ func httpRequest(in httpRequestInput) ([]byte, http.Header, int, error) {
 	}
 
 	req.Header = in.headers
+	if in.basicAuthUser != "" {
+		if req.Header == nil {
+			req.Header = make(http.Header)
+		}
+
+		req.SetBasicAuth(in.basicAuthUser, in.basicAuthPassword)
+	}
 
 	var resp *http.Response
 
