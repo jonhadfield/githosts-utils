@@ -68,20 +68,20 @@ func TestAddBasicAuthToURLWithValidURL(t *testing.T) {
 	require.Equal(t, "https://bob:batteryhorsestaple@example.com", g)
 }
 
-func TestDescribeAzureDevOpsOrgsReposWithInvalidOrg(t *testing.T) {
+func TestDescribeAzureDevOpsReposWithInvalidOrg(t *testing.T) {
 	t.Parallel()
 
 	azureDevOpsHost := AzureDevOpsHost{
 		Caller:           "test",
 		Provider:         "",
 		PAT:              "testpat",
-		Orgs:             nil,
+		Orgs:             []string{""},
 		UserName:         "testuser",
 		DiffRemoteMethod: refsMethod,
 		BackupDir:        t.TempDir(),
 	}
 
-	_, err := azureDevOpsHost.describeAzureDevOpsOrgsRepos("")
+	_, err := azureDevOpsHost.describeRepos()
 
 	require.Error(t, err)
 }

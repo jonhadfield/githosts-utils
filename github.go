@@ -512,48 +512,62 @@ func (gh *GitHubHost) describeGithubUserRepos(ctx context.Context) ([]repository
 }
 
 func (gh *GitHubHost) describeGithubUserOrganizations(ctx context.Context) ([]githubOrganization, errors.E) {
-	logger.Println("listing GitHub user's related Organizations")
-
+	logger.Println("listing GitHub user's organizations")
 	gh.apiStats.startPass("orgs list", "orgs")
 
 	var orgs []githubOrganization
 
-	payload, pErr := createGithubRequestPayload("{ viewer { organizations(first:100) { edges { node { login } } } } }")
-	if pErr != nil {
-		return nil, errors.Wrap(pErr, "failed to create request payload")
-	}
+	after := ""
+	seen := make(map[string]bool)
 
-	bodyStr, err := gh.makeGithubRequest(ctx, payload)
-	if err != nil {
-		logger.Print(err)
-
-		return nil, errors.WithMessage(err, "failed to list GitHub organizations")
-	}
-
-	var respObj githubQueryOrgsResponse
-	if uErr := json.Unmarshal([]byte(bodyStr), &respObj); uErr != nil {
-		logger.Print(uErr)
-
-		return nil, errors.Wrap(uErr, "failed to unmarshal response")
-	}
-
-	if len(respObj.Errors) > 0 {
-		for _, queryError := range respObj.Errors {
-			logger.Printf("failed to retrieve organizations user's a member of: %s", queryError.Message)
+	for {
+		args := "first:" + strconv.Itoa(gitHubCallSize)
+		if after != "" {
+			args += " after: " + strconv.Quote(after)
 		}
 
-		return nil, errors.New("failed to retrieve organizations user's a member of")
+		payload, pErr := createGithubRequestPayload("{ viewer { organizations(" + args +
+			") { edges { node { login } } pageInfo { endCursor hasNextPage } } } }")
+		if pErr != nil {
+			return nil, errors.Wrap(pErr, "failed to create request payload")
+		}
+
+		body, err := gh.makeGithubRequest(ctx, payload)
+		if err != nil {
+			return nil, errors.WithMessage(err, "failed to list GitHub organizations")
+		}
+
+		var resp githubQueryOrgsResponse
+		if uErr := json.Unmarshal([]byte(body), &resp); uErr != nil {
+			return nil, errors.Wrap(uErr, "failed to decode GitHub organizations")
+		}
+
+		if len(resp.Errors) > 0 {
+			return nil, errors.New("failed to retrieve GitHub organizations")
+		}
+
+		page := resp.Data.Viewer.Organizations
+		if page.Edges == nil {
+			return nil, errors.New("GitHub response missing viewer organizations")
+		}
+
+		for _, edge := range page.Edges {
+			orgs = append(orgs, githubOrganization{Login: edge.Node.Login})
+		}
+
+		gh.apiStats.recordItems(len(page.Edges))
+
+		if !page.PageInfo.HasNextPage {
+			return orgs, nil
+		}
+
+		after = page.PageInfo.EndCursor
+		if after == "" || seen[after] {
+			return nil, errors.New("GitHub organizations page has a missing or repeated cursor")
+		}
+
+		seen[after] = true
 	}
-
-	for _, org := range respObj.Data.Viewer.Organizations.Edges {
-		orgs = append(orgs, githubOrganization{
-			Login: org.Node.Login,
-		})
-	}
-
-	gh.apiStats.recordItems(len(orgs))
-
-	return orgs, nil
 }
 
 // githubOrganization identifies an organization by its login - the immutable
@@ -720,28 +734,22 @@ func (gh *GitHubHost) describeRepos() (describeReposOutput, errors.E) {
 		}
 	}
 
-	// set orgs repos to retrieve to those specified when client constructed
+	// Expand the wildcard afresh on each run without modifying the caller's slice.
 	orgs := gh.Orgs
-
-	// if we get a wildcard, get all orgs user belongs to
-	if slices.Contains(gh.Orgs, "*") {
-		// delete the wildcard, leaving any existing specified orgs that may have been passed in
+	if slices.Contains(orgs, "*") {
 		orgs = remove(orgs, "*")
-		// get a list of orgs the authenticated user belongs to
-		githubOrgs, err := gh.describeGithubUserOrganizations(ctx)
-		if err != nil {
-			logger.Print("failed to get user's GitHub organizations")
 
+		memberships, err := gh.describeGithubUserOrganizations(ctx)
+		if err != nil {
 			return describeReposOutput{}, err
 		}
 
-		for _, gho := range githubOrgs {
-			orgs = append(orgs, gho.Login)
+		for _, org := range memberships {
+			orgs = append(orgs, org.Login)
 		}
 	}
 
-	// append repos belonging to any orgs specified
-	for _, org := range orgs {
+	for _, org := range uniqueOrganizations(orgs) {
 		dRepos, err := gh.describeGithubOrgRepos(ctx, org)
 		if err != nil {
 			logger.Printf("failed to get GitHub organization %s repos", org)

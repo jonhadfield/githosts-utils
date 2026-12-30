@@ -73,6 +73,14 @@ Check both `ProviderBackupResult.Error` and each repository’s `Error`. Authent
 
 Bundles are written beneath `<backupDir>/<provider>/<owner>/<repo>/`.
 
+### Backing up multiple organisations
+
+For GitHub, set `Orgs: []string{"*", "extra-org"}` to combine all organisations the token owner belongs to with an explicitly named organisation. Each backup refreshes the complete membership list, including organisations beyond the first 100.
+
+For Azure DevOps, set `Orgs: []string{"first-org", "second-org"}`. Both `Backup()` and `ListOwnRepos(ctx)` include every configured organisation. The PAT must have access to each one. Bundles are stored under `<backupDir>/dev.azure.com/<organisation>/<project>/<repository>/`.
+
+Both providers query each organisation once per run, ignoring duplicate names and differences in case. If discovery fails, `Backup()` returns an error before starting any clones.
+
 ### Diff Remote Method
 
 Each host accepts a `DiffRemoteMethod` value of either `"clone"` or `"refs"`:
@@ -123,7 +131,7 @@ repos, err := host.ListOrgRepos(ctx, "my-org")
 | GitHub | the token owner's repositories, honouring `LimitUserOwned` | repositories the user owns | the organisation's repositories | member logins (`read:org` shows private members) |
 | GitLab | projects at `ProjectMinAccessLevel` or above | the user's personal projects | the group's projects, including subgroups (`org` is the full path) | usernames, including inherited members |
 | Bitbucket | repositories in the configured or discovered workspaces | the user's personal workspace (`user` is its workspace ID or UUID) | the workspace's repositories | member UUIDs in braces, which `ListUserRepos` accepts |
-| Azure DevOps | every repository in the first configured organisation, as `Backup()` processes | not supported | every repository in every project of the organisation | users' principal names (needs the Member Entitlement Management read scope) |
+| Azure DevOps | every repository across all configured organisations | not supported | every repository in every project of the organisation | users' principal names (needs the Member Entitlement Management read scope) |
 | Gitea | every user's repositories, through the admin endpoints `Backup()` uses (needs a site-admin token) | the user's repositories | the organisation's repositories | member logins (non-members see public members only) |
 | Codeberg | the token's repositories (`/user/repos`), honouring `LimitUserOwned` | the user's repositories | the organisation's repositories | member logins (non-members see public members only) |
 | Sourcehut | the token owner's public repositories (Backup also adds `Orgs` usernames) | the user's repositories the token can see (`~` optional) | not supported | not supported |

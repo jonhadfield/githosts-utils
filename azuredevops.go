@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,10 +14,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-retryablehttp"
-	"github.com/microsoft/azure-devops-go-api/azuredevops/v7"
 	"gitlab.com/tozd/go/errors"
-
-	azdevopscore "github.com/microsoft/azure-devops-go-api/azuredevops/v7/core"
 )
 
 const (
@@ -169,42 +165,23 @@ func NewAzureDevOpsHost(input NewAzureDevOpsHostInput) (*AzureDevOpsHost, error)
 }
 
 func (ad *AzureDevOpsHost) describeRepos() (describeReposOutput, errors.E) {
-	var repos []repository
-
-	var org string
-
-	switch len(ad.Orgs) {
-	case 0:
-		return describeReposOutput{}, errors.New("no organizations specified")
-	case 1:
-		org = ad.Orgs[0]
-	default:
-		log.Printf("multiple organizations not currently supported. using first: %s", ad.Orgs[0])
-
-		org = ad.Orgs[0]
-	}
-
-	// append repos belonging to any orgs specified
-	logger.Printf("listing Azure DevOps organization %s's repositories", org)
-
-	orgRepos, err := ad.describeAzureDevOpsOrgsRepos(org)
+	listed, err := ad.ListOwnRepos(context.Background())
 	if err != nil {
-		logger.Printf("failed to get Azure DevOps organization %s repos", org)
-
-		return describeReposOutput{}, errors.WithMessagef(err, "failed to get Azure DevOps organization %s repos", org)
+		return describeReposOutput{}, errors.WithStack(err)
 	}
 
-	if len(orgRepos) == 0 {
-		logger.Printf("no repos found for organization: %s", org)
-
-		return describeReposOutput{}, nil
+	repos := make([]repository, 0, len(listed))
+	for _, repo := range listed {
+		repos = append(repos, repository{
+			Name:              repo.Name,
+			Owner:             repo.Owner,
+			PathWithNameSpace: repo.PathWithNamespace,
+			Domain:            repo.Domain,
+			HTTPSUrl:          repo.CloneURL,
+		})
 	}
 
-	repos = append(repos, orgRepos...)
-
-	return describeReposOutput{
-		Repos: repos,
-	}, nil
+	return describeReposOutput{Repos: repos}, nil
 }
 
 type NewAzureDevOpsHostInput struct {
@@ -245,94 +222,6 @@ func AddBasicAuthToURL(originalURL, username, password string) (string, error) {
 	parsedURL.User = url.UserPassword(username, password)
 
 	return parsedURL.String(), nil
-}
-
-func (ad *AzureDevOpsHost) describeAzureDevOpsOrgsRepos(org string) ([]repository, errors.E) {
-	if org == "" {
-		return nil, errors.New("organization not specified")
-	}
-
-	organizationUrl := fmt.Sprintf("https://%s/%s", azureDevOpsDomain, org)
-
-	basicAuth := generateBasicAuth(ad.UserName, ad.PAT)
-
-	connection := azuredevops.NewPatConnection(organizationUrl, ad.PAT)
-
-	ctx := context.Background()
-
-	coreClient, err := azdevopscore.NewClient(ctx, connection)
-	if err != nil {
-		return nil, errors.Errorf("failed to create Azure DevOps core client: %s", err)
-	}
-
-	projects, err := listProjects(ctx, coreClient)
-	if err != nil {
-		return nil, errors.Errorf("failed to list projects: %s", err)
-	}
-
-	var allRepos []AzureDevOpsRepo
-
-	for _, project := range projects {
-		logger.Printf("listing Azure DevOps organization %s's project %s repositories", org, *project.Name)
-
-		var projectRepos []AzureDevOpsRepo
-
-		projectRepos, err = ListAllRepositories(ad.HttpClient, basicAuth, *project.Name, org)
-		if err != nil {
-			return nil, errors.Errorf("failed to list repositories for organization: %s project: %s - %s", org, *project.Name, err)
-		}
-
-		if len(projectRepos) == 0 || projectRepos[0].Name == "" {
-			log.Printf("No repositories found for project: %v", *project.Name)
-
-			continue
-		}
-
-		allRepos = append(allRepos, projectRepos...)
-	}
-
-	var gRepos []repository
-
-	for _, repo := range allRepos {
-		gRepos = append(gRepos, repository{
-			Name:              repo.Name,
-			Owner:             org,
-			PathWithNameSpace: org + "/" + repo.Project.Name + "/" + repo.Name,
-			Domain:            azureDevOpsDomain,
-			HTTPSUrl:          repo.WebUrl,
-		})
-	}
-
-	return gRepos, nil
-}
-
-func listProjects(ctx context.Context, cClient azdevopscore.Client) ([]azdevopscore.TeamProjectReference, error) {
-	var projects []azdevopscore.TeamProjectReference
-
-	var continuationToken *int
-
-	for {
-		responseValue, err := cClient.GetProjects(ctx,
-			azdevopscore.GetProjectsArgs{ContinuationToken: continuationToken})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get projects: %w", err)
-		}
-
-		projects = append(projects, responseValue.Value...)
-
-		if responseValue.ContinuationToken == "" {
-			break
-		}
-
-		continuationTokenValue, err := strconv.Atoi(responseValue.ContinuationToken)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert continuation token to int: %w", err)
-		}
-
-		continuationToken = &continuationTokenValue
-	}
-
-	return projects, nil
 }
 
 type AzureDevOpsRepo struct {

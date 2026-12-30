@@ -128,6 +128,10 @@ func (ad *AzureDevOpsHost) listOrgProjects(ctx context.Context, org string) ([]P
 			return nil, err
 		}
 
+		if page.Value == nil {
+			return nil, errors.Errorf("invalid Azure DevOps projects response for %s: missing value array", org)
+		}
+
 		projects = append(projects, page.Value...)
 
 		continuation = header.Get(azureDevOpsContinuationHeader)
@@ -137,14 +141,27 @@ func (ad *AzureDevOpsHost) listOrgProjects(ctx context.Context, org string) ([]P
 	}
 }
 
-// ListOwnRepos lists the repositories Backup processes: those of the first
-// configured organisation, as Backup does not support more than one.
+// ListOwnRepos lists all configured organizations in order. Finish discovery
+// before handing any repositories to Backup so a failure cannot go unnoticed.
 func (ad *AzureDevOpsHost) ListOwnRepos(ctx context.Context) ([]Repository, error) {
 	if len(ad.Orgs) == 0 {
 		return nil, errors.New("no organizations specified")
 	}
 
-	return ad.ListOrgRepos(ctx, ad.Orgs[0])
+	var repos []Repository
+
+	for _, org := range uniqueOrganizations(ad.Orgs) {
+		logger.Printf("listing Azure DevOps organization %s repositories", org)
+
+		listed, err := ad.ListOrgRepos(ctx, org)
+		if err != nil {
+			return nil, errors.WithMessagef(err, "failed to list Azure DevOps organization %q", org)
+		}
+
+		repos = append(repos, listed...)
+	}
+
+	return repos, nil
 }
 
 // ListUserRepos is not supported: Azure DevOps repositories belong to
@@ -197,6 +214,10 @@ func (ad *AzureDevOpsHost) ListOrgRepos(ctx context.Context, org string) ([]Repo
 
 		if _, err = ad.azureDevOpsGet(ctx, reqURL, "organization "+org+" project "+project.Name+" repositories", &page); err != nil {
 			return nil, err
+		}
+
+		if page.Value == nil {
+			return nil, errors.Errorf("invalid Azure DevOps repository response for project %s: missing value array", project.Name)
 		}
 
 		for _, r := range page.Value {

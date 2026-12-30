@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- Azure DevOps now backs up and lists repositories across all configured organisations. The PAT needs access to each one.
+
 ### Fixed
 
+- Follow every page of GitHub organisation memberships and refresh wildcard selections on each backup without changing the caller's configuration.
 - Report authentication and access failures during repository discovery on GitLab, Gitea, GitHub and Azure DevOps.
 - Collect every Bitbucket backup result and wait for workers to exit, even when a repository fails.
 

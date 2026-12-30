@@ -315,14 +315,34 @@ func getDiffRemoteMethod(input string) (string, error) {
 	return input, nil
 }
 
+// remove always returns a new slice so callers can safely append to it.
 func remove(s []string, r string) []string {
-	for i, v := range s {
-		if v == r {
-			return append(s[:i], s[i+1:]...)
+	out := make([]string, 0, len(s))
+	for _, v := range s {
+		if v != r {
+			out = append(out, v)
 		}
 	}
 
-	return s
+	return out
+}
+
+// GitHub and Azure DevOps organization names are case-insensitive. Preserve
+// the first spelling and order so repeated entries cannot queue duplicate backups.
+func uniqueOrganizations(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	orgs := make([]string, 0, len(names))
+
+	for _, name := range names {
+		key := strings.ToLower(name)
+		if !seen[key] {
+			seen[key] = true
+
+			orgs = append(orgs, name)
+		}
+	}
+
+	return orgs
 }
 
 func canonicalDiffRemoteMethod(method string) string {

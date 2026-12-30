@@ -156,13 +156,23 @@ func TestAzureDevOpsListOrgRepos(t *testing.T) {
 	}
 }
 
-func TestAzureDevOpsListOwnReposUsesFirstOrg(t *testing.T) {
-	host := newTestAzureDevOpsHost(t, azureDevOpsOrgMux(t))
+func TestAzureDevOpsListOwnReposUsesAllOrgs(t *testing.T) {
+	mux := azureDevOpsOrgMux(t)
+	mux.HandleFunc("/other/_apis/projects", func(w http.ResponseWriter, _ *http.Request) {
+		writeRaw(w, `{"value":[{"id":"p1","name":"Internal"}]}`)
+	})
+	mux.HandleFunc("/other/p1/_apis/git/repositories", func(w http.ResponseWriter, _ *http.Request) {
+		writeRaw(w, `{"value":[{"name":"service","webUrl":"https://dev.azure.com/other/Internal/_git/service"}]}`)
+	})
+
+	host := newTestAzureDevOpsHost(t, mux)
 	host.Orgs = []string{"acme", "other"}
 
 	repos, err := host.ListOwnRepos(context.Background())
 	require.NoError(t, err)
-	require.Len(t, repos, 3)
+	require.Len(t, repos, 4)
+	require.Equal(t, "acme/Internal/service", repos[0].PathWithNamespace)
+	require.Equal(t, "other/Internal/service", repos[3].PathWithNamespace)
 
 	host.Orgs = nil
 

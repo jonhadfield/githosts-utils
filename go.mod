@@ -13,7 +13,6 @@ retract (
 require (
 	filippo.io/age v1.4.0
 	github.com/hashicorp/go-retryablehttp v0.7.8
-	github.com/microsoft/azure-devops-go-api/azuredevops/v7 v7.1.0
 	github.com/peterhellberg/link v1.3.0
 	github.com/stretchr/testify v1.12.1
 	gitlab.com/tozd/go/errors v0.12.0
@@ -21,7 +20,6 @@ require (
 
 require (
 	filippo.io/hpke v0.4.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
