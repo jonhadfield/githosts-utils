@@ -191,7 +191,7 @@ func (ad *AzureDevOpsHost) describeRepos() (describeReposOutput, errors.E) {
 	if err != nil {
 		logger.Printf("failed to get Azure DevOps organization %s repos", org)
 
-		return describeReposOutput{}, errors.Wrapf(err, "failed to get Azure DevOps organization %s repos", org)
+		return describeReposOutput{}, errors.WithMessagef(err, "failed to get Azure DevOps organization %s repos", org)
 	}
 
 	if len(orgRepos) == 0 {
@@ -366,6 +366,22 @@ func generateBasicAuth(userName string, pat string) string {
 	return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", userName, pat)))
 }
 
+// Azure DevOps can return a 203 sign-in page when the PAT is invalid.
+func azureDevOpsResponseError(status int, what string) errors.E {
+	switch status {
+	case http.StatusOK:
+		return nil
+	case http.StatusNonAuthoritativeInfo, http.StatusUnauthorized:
+		return errors.Errorf("Azure DevOps authentication failed getting %s (HTTP %d)", what, status)
+	case http.StatusForbidden:
+		return errors.Errorf("Azure DevOps access denied getting %s (HTTP 403)", what)
+	case http.StatusNotFound:
+		return errors.Errorf("Azure DevOps %s not found (HTTP 404)", what)
+	default:
+		return errors.Errorf("failed to get Azure DevOps %s (HTTP %d)", what, status)
+	}
+}
+
 func ListAllRepositories(httpClient *retryablehttp.Client, basicAuth, projectName, orgName string) ([]AzureDevOpsRepo, error) {
 	return listAllRepositoriesWithURL(httpClient, basicAuth, projectName, orgName,
 		fmt.Sprintf("https://%s", azureDevOpsDomain))
@@ -386,11 +402,11 @@ func listAllRepositoriesWithURL(httpClient *retryablehttp.Client, basicAuth, pro
 		return nil, fmt.Errorf("failed to make request: %w", err)
 	}
 
-	defer func() {
-		if err = resp.Body.Close(); err != nil {
-			return
-		}
-	}()
+	defer resp.Body.Close()
+
+	if statusErr := azureDevOpsResponseError(resp.StatusCode, "repositories"); statusErr != nil {
+		return nil, statusErr
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -401,6 +417,10 @@ func listAllRepositoriesWithURL(httpClient *retryablehttp.Client, basicAuth, pro
 
 	if err = json.Unmarshal(body, r); err != nil {
 		return nil, fmt.Errorf("failed to unmarshall json: %w", err)
+	}
+
+	if r.Value == nil {
+		return nil, fmt.Errorf("invalid Azure DevOps repository response: missing value array")
 	}
 
 	return r.Value, nil

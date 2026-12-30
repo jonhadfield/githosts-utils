@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"gitlab.com/tozd/go/errors"
@@ -393,7 +394,17 @@ func (bb BitbucketHost) getAPIURL() string {
 }
 
 func bitBucketWorker(config WorkerConfig, jobs <-chan repository, results chan<- RepoBackupResults) {
+	delay := config.DefaultDelay
+	if envDelay, err := strconv.Atoi(os.Getenv(config.DelayEnvVar)); err == nil {
+		delay = envDelay
+	}
+
+	waitBeforeNext := false
 	for repo := range jobs {
+		if waitBeforeNext {
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+		}
+
 		// Set up authentication for the repo
 		if config.SetupRepo != nil {
 			config.SetupRepo(&repo)
@@ -419,14 +430,7 @@ func bitBucketWorker(config WorkerConfig, jobs <-chan repository, results chan<-
 		})
 		results <- repoBackupResult(repo, err)
 
-		// Add delay between repository backups to prevent rate limiting
-		delay := config.DefaultDelay
-		if config.DelayEnvVar != "" {
-			if envDelay, sErr := strconv.Atoi(os.Getenv(config.DelayEnvVar)); sErr == nil {
-				delay = envDelay
-			}
-		}
-		time.Sleep(time.Duration(delay) * time.Millisecond)
+		waitBeforeNext = true
 	}
 }
 
@@ -447,37 +451,31 @@ func (bb BitbucketHost) Backup() ProviderBackupResult {
 		}
 	}
 
+	workers := min(maxConcurrent, len(drO.Repos))
 	jobs := make(chan repository, len(drO.Repos))
-	results := make(chan RepoBackupResults, maxConcurrent)
+	results := make(chan RepoBackupResults, workers)
 
-	for w := 1; w <= maxConcurrent; w++ {
-		go bitBucketWorker(WorkerConfig{
-			LogLevel:         bb.LogLevel,
-			BackupDir:        bb.BackupDir,
-			DiffRemoteMethod: bb.diffRemoteMethod(),
-			BackupsToKeep:    bb.BackupsToRetain,
-			BackupLFS:        bb.BackupLFS,
-			DefaultDelay:     bitbucketDefaultWorkerDelay,
-			DelayEnvVar:      bitbucketEnvVarWorkerDelay,
-			Secrets:          []string{bb.OAuthToken, bb.APIToken},
-			SetupRepo: func(repo *repository) {
-				cloneAuth := bb.cloneAuth()
-				switch {
-				case bb.OAuthToken != "":
-					logger.Printf("BitBucket clone: using OAuth token for repository %s", repo.PathWithNameSpace)
-				case bb.APIToken == "":
-					logger.Printf("BitBucket clone: no authentication available for repository %s", repo.PathWithNameSpace)
-
-					return
-				}
-				repo.Auth = cloneAuth
-			},
-			EncryptionPassphrase: bb.EncryptionPassphrase,
-		}, jobs, results)
+	config := WorkerConfig{
+		LogLevel:         bb.LogLevel,
+		BackupDir:        bb.BackupDir,
+		DiffRemoteMethod: bb.diffRemoteMethod(),
+		BackupsToKeep:    bb.BackupsToRetain,
+		BackupLFS:        bb.BackupLFS,
+		DefaultDelay:     bitbucketDefaultWorkerDelay,
+		DelayEnvVar:      bitbucketEnvVarWorkerDelay,
+		Secrets:          []string{bb.OAuthToken, bb.APIToken},
+		SetupRepo: func(repo *repository) {
+			repo.Auth = bb.cloneAuth()
+		},
+		EncryptionPassphrase: bb.EncryptionPassphrase,
 	}
 
-	for x := range drO.Repos {
-		repo := drO.Repos[x]
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() { bitBucketWorker(config, jobs, results) })
+	}
+
+	for _, repo := range drO.Repos {
 		jobs <- repo
 	}
 
@@ -485,18 +483,21 @@ func (bb BitbucketHost) Backup() ProviderBackupResult {
 
 	var providerBackupResults ProviderBackupResult
 
-	for a := 1; a <= len(drO.Repos); a++ {
+	// Every job sends one result. Keep draining after a failure so no worker
+	// is left blocked on the bounded results channel.
+	for range drO.Repos {
 		res := <-results
 		if res.Error != nil {
 			logger.Printf("backup failed: %+v\n", res.Error)
-
-			providerBackupResults.Error = res.Error
-
-			return providerBackupResults
+			if providerBackupResults.Error == nil {
+				providerBackupResults.Error = res.Error
+			}
 		}
 
 		providerBackupResults.BackupResults = append(providerBackupResults.BackupResults, res)
 	}
+
+	wg.Wait()
 
 	return providerBackupResults
 }

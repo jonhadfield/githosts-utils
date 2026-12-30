@@ -157,6 +157,8 @@ func (g *GiteaHost) makeGiteaRequest(reqUrl string) (*http.Response, []byte, err
 		return nil, nil, fmt.Errorf("failed to request %s: %w", reqUrl, err)
 	}
 
+	defer resp.Body.Close()
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read response body: %w", err)
@@ -164,9 +166,7 @@ func (g *GiteaHost) makeGiteaRequest(reqUrl string) (*http.Response, []byte, err
 
 	body = bytes.ReplaceAll(body, []byte("\r"), []byte("\r\n"))
 
-	_ = resp.Body.Close()
-
-	return resp, body, err //nolint:wrapcheck // error already wrapped by io.ReadAll caller
+	return resp, body, nil
 }
 
 type repoExistsInput struct {
@@ -784,28 +784,15 @@ func (g *GiteaHost) getAllUserRepos(userName string) ([]repository, errors.E) {
 
 		resp, body, err = g.makeGiteaRequest(reqUrl) //nolint:bodyclose // response body is closed in makeGiteaRequest
 		if err != nil {
-			logger.Printf("failed to get repos: %v", err)
+			return nil, errors.WithMessage(err, "failed to get Gitea user repositories")
+		}
 
-			return nil, errors.Wrap(err, "failed to parse get user repos URL")
+		if statusErr := g.handleGiteaAPIResponse(resp, "user repositories"); statusErr != nil {
+			return nil, statusErr
 		}
 
 		if g.LogLevel > 0 {
 			logger.Print(string(body))
-		}
-
-		switch resp.StatusCode {
-		case http.StatusOK:
-			if g.LogLevel > 0 {
-				logger.Println("repos retrieved successfully")
-			}
-		case http.StatusForbidden:
-			logger.Println("failed to get repos due to invalid or missing credentials (HTTP 403)")
-
-			return nil, errors.Wrap(err, "failed to get repos due to invalid or missing credentials (HTTP 403)")
-		default:
-			logger.Printf("failed to get repos with unexpected response: %d (%s)", resp.StatusCode, resp.Status)
-
-			return nil, errors.Wrap(err, "failed to parse get user repos URL")
 		}
 
 		var respObj []giteaRepository
@@ -952,7 +939,7 @@ func (g *GiteaHost) getAllUserRepositories() ([]repository, errors.E) {
 	if err != nil {
 		logger.Print("failed to get all users")
 
-		return nil, errors.Wrap(err, "failed to get all users")
+		return nil, errors.WithMessage(err, "failed to get all users")
 	}
 
 	var repos []repository
@@ -968,7 +955,7 @@ func (g *GiteaHost) getAllUserRepositories() ([]repository, errors.E) {
 		if err != nil {
 			logger.Print("failed to get all user repositories")
 
-			return nil, errors.Wrap(err, "failed to get all user repositories")
+			return nil, errors.WithMessage(err, "failed to get all user repositories")
 		}
 
 		repos = append(repos, userRepos...)
@@ -1055,10 +1042,8 @@ func (g *GiteaHost) handleGiteaAPIResponse(resp *http.Response, resource string)
 		}
 
 		return nil
-	case http.StatusForbidden:
-		logger.Printf("failed to get %s due to invalid or missing credentials (HTTP 403)", resource)
-
-		return errors.Errorf("forbidden response to Gitea request for %s", resource)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return errors.Errorf("Gitea access denied for %s (HTTP %d)", resource, resp.StatusCode)
 	default:
 		logger.Printf("failed to get %s with unexpected response: %d (%s)", resource, resp.StatusCode, resp.Status)
 

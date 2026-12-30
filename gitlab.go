@@ -52,17 +52,13 @@ func (gl *GitLabHost) getAuthenticatedGitLabUser() (gitlabUser, errors.E) {
 	return gl.authenticatedGitLabUser(context.Background())
 }
 
-// authenticatedGitLabUser returns the token's user. A token GitLab rejects
-// yields an empty user and no error, which callers detect by its zero ID.
+// authenticatedGitLabUser requires a valid user identity before listing private projects.
 func (gl *GitLabHost) authenticatedGitLabUser(parent context.Context) (gitlabUser, errors.E) {
 	gitlabToken := strings.TrimSpace(gl.Token)
 	if gitlabToken == "" {
 		return gitlabUser{}, errors.New("GitLab token not provided")
 	}
 
-	var err error
-
-	// use default if not passed
 	if gl.APIURL == "" {
 		gl.APIURL = gitlabAPIURL
 	}
@@ -72,9 +68,7 @@ func (gl *GitLabHost) authenticatedGitLabUser(parent context.Context) (gitlabUse
 	ctx, cancel := context.WithTimeout(parent, defaultHttpRequestTimeout)
 	defer cancel()
 
-	var req *retryablehttp.Request
-
-	req, err = retryablehttp.NewRequestWithContext(ctx, http.MethodGet, getUserIDURL, nil)
+	req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, getUserIDURL, nil)
 	if err != nil {
 		return gitlabUser{}, errors.Errorf("failed to create request: %s", err)
 	}
@@ -83,43 +77,33 @@ func (gl *GitLabHost) authenticatedGitLabUser(parent context.Context) (gitlabUse
 	req.Header.Set(HeaderContentType, contentTypeApplicationJSON)
 	req.Header.Set(HeaderAccept, contentTypeApplicationJSON)
 
-	var resp *http.Response
-
-	resp, err = gl.httpClient.Do(req)
+	resp, err := gl.httpClient.Do(req)
 	if err != nil {
 		return gitlabUser{}, errors.Errorf("request failed: %s", err)
 	}
 
-	bodyB, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return gitlabUser{
-			UserName: "",
-		}, nil
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return gitlabUser{}, errors.Errorf("GitLab authentication failed (HTTP %d)", resp.StatusCode)
 	}
 
-	bodyStr := string(bytes.ReplaceAll(bodyB, []byte("\r"), []byte("\r\n")))
-
-	_ = resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		if gl.LogLevel > 0 {
-			logger.Println("authentication successful")
-		}
-	case http.StatusForbidden:
-		logger.Println("failed to authenticate (HTTP 403)")
-	case http.StatusUnauthorized:
-		logger.Println("failed to authenticate due to invalid credentials (HTTP 401)")
-	default:
-		logger.Printf("failed to authenticate due to unexpected response: %d (%s)", resp.StatusCode, resp.Status)
-
-		return gitlabUser{}, errors.Errorf("failed to authenticate due to unexpected response: %d (%s)", resp.StatusCode, resp.Status)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return gitlabUser{}, errors.WithMessage(err, "failed to read GitLab authentication response")
 	}
 
 	var user gitlabUser
+	if err = json.Unmarshal(body, &user); err != nil {
+		return gitlabUser{}, errors.WithMessage(err, "failed to decode GitLab authentication response")
+	}
 
-	if err = json.Unmarshal([]byte(bodyStr), &user); err != nil {
-		return gitlabUser{}, errors.Errorf("failed to unmarshall gitlab json response: %s", err.Error())
+	if user.ID <= 0 {
+		return gitlabUser{}, errors.New("GitLab authentication failed: missing or invalid user ID")
+	}
+
+	if gl.LogLevel > 0 {
+		logger.Println("authentication successful")
 	}
 
 	return user, nil
@@ -320,14 +304,14 @@ func makeGitLabRequest(parent context.Context, c *http.Client, reqUrl, token str
 		return nil, nil, errors.Errorf("request failed: %s", err.Error())
 	}
 
+	defer resp.Body.Close()
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, nil, errors.Errorf("failed to read response body: %s", err.Error())
 	}
 
 	body = bytes.ReplaceAll(body, []byte("\r"), []byte("\r\n"))
-
-	_ = resp.Body.Close()
 
 	return resp, body, nil
 }
@@ -432,11 +416,6 @@ func (gl *GitLabHost) Backup() ProviderBackupResult {
 			BackupResults: nil,
 			Error:         err,
 		}
-	}
-
-	if gl.User.ID == 0 {
-		// skip backup if user is not authenticated
-		return ProviderBackupResult{}
 	}
 
 	repoDesc, err := gl.describeRepos()

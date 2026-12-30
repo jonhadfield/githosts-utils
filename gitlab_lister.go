@@ -32,10 +32,6 @@ func (gl *GitLabHost) cloneAuth(ctx context.Context) (BasicAuth, errors.E) {
 		if err != nil {
 			return BasicAuth{}, err
 		}
-
-		if user.ID == 0 {
-			return BasicAuth{}, errors.New("GitLab authentication failed")
-		}
 	}
 
 	return BasicAuth{User: user.UserName, Password: stripTrailing(gl.Token, "\n")}, nil

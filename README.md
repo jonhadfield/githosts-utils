@@ -51,13 +51,27 @@ func main() {
     }
 
     results := host.Backup()
+    failed := false
     for _, r := range results.BackupResults {
+        if r.Error != nil {
+            log.Printf("%s failed: %v", r.Repo, r.Error)
+            failed = true
+            continue
+        }
         log.Printf("%s: %s", r.Repo, r.Status)
+    }
+    if results.Error != nil {
+        log.Fatal(results.Error)
+    }
+    if failed {
+        os.Exit(1)
     }
 }
 ```
 
-`Backup()` returns a `ProviderBackupResult` containing the status of each repository. Bundles are written beneath `<backupDir>/<provider>/<owner>/<repo>/`.
+Check both `ProviderBackupResult.Error` and each repository’s `Error`. Authentication and discovery failures can leave `BackupResults` empty. Bitbucket returns all repository results and also reports the first failure in `ProviderBackupResult.Error`.
+
+Bundles are written beneath `<backupDir>/<provider>/<owner>/<repo>/`.
 
 ### Diff Remote Method
 

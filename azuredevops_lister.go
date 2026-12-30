@@ -89,19 +89,13 @@ func (ad *AzureDevOpsHost) azureDevOpsGet(ctx context.Context, reqURL, what stri
 
 	defer resp.Body.Close()
 
+	if statusErr := azureDevOpsResponseError(resp.StatusCode, what); statusErr != nil {
+		return nil, statusErr
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to read %s response", what)
-	}
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNonAuthoritativeInfo, http.StatusUnauthorized:
-		return nil, errors.Errorf("Azure DevOps authentication failed getting %s (HTTP %d)", what, resp.StatusCode)
-	case http.StatusNotFound:
-		return nil, errors.Errorf("Azure DevOps %s not found (HTTP 404)", what)
-	default:
-		return nil, errors.Errorf("failed to get Azure DevOps %s: %d (%s)", what, resp.StatusCode, resp.Status)
 	}
 
 	if uErr := json.Unmarshal(body, out); uErr != nil {

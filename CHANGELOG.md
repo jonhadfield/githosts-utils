@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Report authentication and access failures during repository discovery on GitLab, Gitea, GitHub and Azure DevOps.
+- Collect every Bitbucket backup result and wait for workers to exit, even when a repository fails.
+
 ## v2.3.7
 
 ### Fixed

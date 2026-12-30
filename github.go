@@ -198,6 +198,9 @@ type githubQueryNamesResponse struct {
 			}
 		}
 	} `json:"data"`
+	Errors []struct {
+		Type string
+	} `json:"errors"`
 }
 
 type githubQueryOrgsResponse struct {
@@ -347,13 +350,11 @@ func (gh *GitHubHost) doGithubRequest(parent context.Context, payload string) (s
 			return "", nil, errors.New("GitHub authorisation with fine grained PAT (Personal Access OAuthToken) failed as their GraphQL endpoint currently only supports classic PATs: https://github.blog/2022-10-18-introducing-fine-grained-personal-access-tokens-for-github/#coming-next")
 		}
 
-		logger.Printf("GitHub authorisation failed: %s", bodyStr)
-
-		return "", nil, errors.Errorf("GitHub authorisation failed: %s", bodyStr)
+		return "", nil, errors.New("GitHub authorisation failed (HTTP 401)")
 	case http.StatusOK:
 		// authorisation successful
 	default:
-		return "", nil, errors.New("GitHub authorisation failed")
+		return "", nil, errors.Errorf("GitHub request failed (HTTP %d)", resp.StatusCode)
 	}
 
 	return bodyStr, resp.Header.Clone(), nil
@@ -474,7 +475,7 @@ func (gh *GitHubHost) describeGithubUserRepos(ctx context.Context) ([]repository
 
 		bodyStr, err := gh.makeGithubRequest(ctx, payload)
 		if err != nil {
-			return nil, errors.Wrap(err, "GitHub request failed")
+			return nil, errors.WithMessage(err, "failed to list GitHub user repositories")
 		}
 
 		var respObj githubQueryNamesResponse
@@ -482,6 +483,18 @@ func (gh *GitHubHost) describeGithubUserRepos(ctx context.Context) ([]repository
 			logger.Print(uErr)
 
 			return nil, errors.Wrap(uErr, "failed to unmarshal response")
+		}
+
+		if len(respObj.Errors) > 0 {
+			if kind := respObj.Errors[0].Type; kind != "" {
+				return nil, errors.Errorf("GitHub viewer repositories query failed: %s", kind)
+			}
+
+			return nil, errors.New("GitHub viewer repositories query failed")
+		}
+
+		if respObj.Data.Viewer.Repositories.Edges == nil {
+			return nil, errors.New("GitHub response missing viewer repositories")
 		}
 
 		repos = append(repos, githubEdgesToRepos(respObj.Data.Viewer.Repositories.Edges)...)
@@ -514,7 +527,7 @@ func (gh *GitHubHost) describeGithubUserOrganizations(ctx context.Context) ([]gi
 	if err != nil {
 		logger.Print(err)
 
-		return nil, errors.Wrap(err, "GitHub request failed")
+		return nil, errors.WithMessage(err, "failed to list GitHub organizations")
 	}
 
 	var respObj githubQueryOrgsResponse

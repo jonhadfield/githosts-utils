@@ -440,8 +440,8 @@ func TestGitLabDescribeRepos_Unauthorized(t *testing.T) {
 	require.NoError(t, err)
 
 	user, err := host.getAuthenticatedGitLabUser()
-	require.NoError(t, err)
-	require.Equal(t, 0, user.ID, "should return empty user on 401")
+	require.ErrorContains(t, err, "HTTP 401")
+	require.Zero(t, user)
 }
 
 // --- Gitea ---
