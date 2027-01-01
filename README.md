@@ -153,9 +153,9 @@ Set `BackupsToRetain` to keep the most recent _n_ bundles per repository. Zero d
 
 Each run stages its mirror in a private temporary directory beside the destination. Git receives HTTPS credentials through a temporary credential helper scoped to the remote host. The library removes the temporary directory on success, failure and skipped backups. A forced process termination can leave temporary files behind.
 
-Before publishing a new bundle, the library restores it to a temporary mirror and runs `git fsck --full`. It publishes the matching manifests and any LFS archive first, then the bundle, and only then removes a replaced backup or applies retention. Allow space for the working mirror and staged files on the backup volume, and a temporary mirror in the system temporary directory.
+Before publishing a new bundle, the library checks the bundle pack checksum. It publishes the matching manifests and any LFS archive first, then the bundle, and only then removes a replaced backup or applies retention. Allow space for the working mirror and staged files on the backup volume.
 
-With `refs`, checking an existing plaintext bundle also requires a local restore. Encrypted bundles with a current manifest use a SHA-256 checksum of the encrypted file instead. A legacy or unreadable manifest triggers a temporary decryption and local restore. A failed integrity check forces a fresh remote backup.
+With `refs`, checking an existing plaintext bundle also verifies the pack checksum. Encrypted bundles with a current manifest use a SHA-256 checksum of the encrypted file instead. A legacy or unreadable manifest triggers a temporary decryption and pack checksum. A failed integrity check forces a fresh remote backup.
 
 ## Encryption
 

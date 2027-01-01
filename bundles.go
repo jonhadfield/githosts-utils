@@ -4,10 +4,13 @@ package githosts
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: git pack checksums use SHA-1
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -28,6 +31,11 @@ const (
 	lfsManifestExtension    = ".lfs.manifest"
 	bundleTimestampChars    = 14
 	minBundleFileNameTokens = 3
+	packHeaderSize          = 12
+	packMagicSize           = 4
+	packObjectCountOffset   = 8
+	bundleHeaderSepSize     = 2
+	bundleReadBufferSize    = 4096
 )
 
 func getLatestBundlePath(backupPath string) (string, error) {
@@ -176,28 +184,134 @@ func checkEncryptedHash(path string, manifest *BundleManifest) error {
 	return nil
 }
 
-// list-heads only reads the header. Restore into an empty mirror so Git has
-// to index the complete pack without borrowing objects from the source.
+// list-heads only reads the header. Check the pack payload as well so a
+// truncated or corrupt bundle cannot be reused just because its refs still parse.
 func verifiedBundleRefs(ctx context.Context, path string) (gitRefs, error) {
 	refs, err := getBundleRefs(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "bundle-check-*")
-	if err != nil {
-		return nil, fmt.Errorf("create verification directory: %w", err)
-	}
-	defer os.RemoveAll(dir)
-	clone := exec.CommandContext(ctx, "git", "clone", "--mirror", "--", path, dir)
-	if out, err := clone.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("restore bundle: %w: %s", err, parseGitError(out))
-	}
-	check := exec.CommandContext(ctx, "git", "-C", dir, "fsck", "--full", "--no-dangling")
-	if out, err := check.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("verify bundle: %w: %s", err, parseGitError(out))
+	if err := verifyBundlePack(ctx, path); err != nil {
+		return nil, fmt.Errorf("verify bundle: %w", err)
 	}
 
 	return refs, nil
+}
+
+func verifyBundlePack(ctx context.Context, path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open bundle: %w", err)
+	}
+	defer file.Close()
+
+	header, packOffset, err := readBundleHeader(file)
+	if err != nil {
+		return err
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat bundle: %w", err)
+	}
+
+	hashSize := sha1.Size
+	if bytes.Contains(header, []byte("@object-format=sha256")) {
+		hashSize = sha256.Size
+	}
+
+	packLen := info.Size() - packOffset
+	if packLen < int64(packHeaderSize+hashSize) {
+		return errors.New("bundle pack is missing or truncated")
+	}
+
+	if _, err := file.Seek(packOffset, io.SeekStart); err != nil {
+		return fmt.Errorf("seek bundle pack: %w", err)
+	}
+
+	packHeader := make([]byte, packHeaderSize)
+	if _, err := io.ReadFull(file, packHeader); err != nil {
+		return errors.New("bundle pack is missing or truncated")
+	}
+	if string(packHeader[:packMagicSize]) != "PACK" {
+		return errors.New("bundle pack is missing or truncated")
+	}
+	objectCount := binary.BigEndian.Uint32(packHeader[packObjectCountOffset:packHeaderSize])
+	if objectCount == 0 {
+		return errors.New("bundle pack is missing or truncated")
+	}
+
+	if _, err := file.Seek(packOffset, io.SeekStart); err != nil {
+		return fmt.Errorf("seek bundle pack: %w", err)
+	}
+
+	var hasher hash.Hash
+	if hashSize == sha256.Size {
+		hasher = sha256.New()
+	} else {
+		hasher = sha1.New() //nolint:gosec // G401: git pack checksums use SHA-1
+	}
+	if err := hashBundlePack(ctx, hasher, file, packLen-int64(hashSize)); err != nil {
+		return err
+	}
+
+	trailer := make([]byte, hashSize)
+	if _, err := io.ReadFull(file, trailer); err != nil {
+		return errors.New("bundle pack is missing or truncated")
+	}
+	if !bytes.Equal(hasher.Sum(nil), trailer) {
+		return errors.New("bundle pack checksum mismatch")
+	}
+
+	return nil
+}
+
+func hashBundlePack(ctx context.Context, hasher hash.Hash, file *os.File, n int64) error {
+	buf := make([]byte, bundleReadBufferSize)
+	remaining := n
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("hash bundle pack: %w", err)
+		}
+
+		chunk := int64(len(buf))
+		if remaining < chunk {
+			chunk = remaining
+		}
+
+		nr, err := io.ReadFull(file, buf[:chunk])
+		if err != nil {
+			return errors.New("bundle pack is missing or truncated")
+		}
+		if _, err := hasher.Write(buf[:nr]); err != nil {
+			return fmt.Errorf("hash bundle pack: %w", err)
+		}
+		remaining -= int64(nr)
+	}
+
+	return nil
+}
+
+func readBundleHeader(file *os.File) ([]byte, int64, error) {
+	var header []byte
+	buf := make([]byte, bundleReadBufferSize)
+	for {
+		n, err := file.Read(buf)
+		if n > 0 {
+			header = append(header, buf[:n]...)
+			if before, _, found := bytes.Cut(header, []byte("\n\n")); found {
+				end := len(before) + bundleHeaderSepSize
+
+				return header[:end], int64(end), nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, 0, errors.New("bundle header is truncated")
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("read bundle header: %w", err)
+		}
+	}
 }
 
 func createBundle(ctx context.Context, logLevel int, workingPath string, repo repository, encryptionPassphrase string) errors.E {

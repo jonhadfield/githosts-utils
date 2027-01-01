@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Verify bundle packs by checksum instead of restoring a temporary mirror and running `git fsck --full`, so backup verification no longer exhausts memory on large repositories.
+
 ## v2.3.8
 
 ### Changed
